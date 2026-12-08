@@ -77,3 +77,27 @@ iSCSI target: 10
 # Demo mode can be used for testing. When set to yes, ANY initiator can discover/use
 # the target. SECURITY WARNING: Do NOT use in production!
 # Demo mode: yes
+
+# Fibre Channel: HBA ports in target mode. No FC target driver is supported
+# yet; check validates these records. See fabrics.conf(5), FIBRE CHANNEL.
+#
+#   FC:                  the ports mhvtl-fabrics may use, by WWPN
+#                        (/sys/class/fc_host/hostN/port_name); others are
+#                        never touched.
+#   FC target: <ID>      a library or standalone drive, on every FC port or
+#                        on its own Port lines. The changer is LUN 0 and each
+#                        drive the LUN of its Slot, as over iSCSI.
+#   Initiator WWPN:      initiator port allowed in, repeatable.
+#   Initiator devices:   <WWPN> <ID>...: that initiator gets only these
+#                        devices (library ID = changer), LUNs unchanged.
+#   LUN base:            added to the record's LUNs; needed when one
+#                        initiator sees two libraries through one port.
+#
+# WWNs as xx:xx:xx:xx:xx:xx:xx:xx or 0x and 16 hex digits. No CHAP, Demo
+# mode, Allowed network or names in FC records.
+#
+#FC:
+# Port: 20:01:34:80:0d:20:51:a8
+#
+#FC target: 10
+# Initiator WWPN: 10:00:00:90:fa:cc:8d:7d
