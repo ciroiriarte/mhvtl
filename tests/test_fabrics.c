@@ -1787,7 +1787,7 @@ static int fakefc_valid_wwn(const char *wwn)
 	return wwn[23] == '\0';
 }
 
-static int fakefc_apply_tpg(const char *tpg, const struct fab_target *t)
+static int fakefc_apply_tpg(const char *tpg, const struct fab_tpg_plan *t)
 {
 	(void)tpg;
 	(void)t;
@@ -1927,6 +1927,371 @@ void test_state_owns_only_created_targets(void)
 	fake_teardown();
 }
 
+/* ---- TPG plans and FC ports (fakefc through fab_apply_all) ---- */
+
+#define FC_I1	"21:00:00:24:ff:00:00:01"
+#define FC_I2	"21:00:00:24:ff:00:00:02"
+
+static const struct fabric_ops fabric_fakefc_pci = {
+	.name		= "fakefc",
+	.valid_wwn	= fakefc_valid_wwn,
+	.driver		= "fakefc_pci",
+	.apply_tpg	= fakefc_apply_tpg,
+};
+
+static void add_backstore(const char *bs)
+{
+	char	p[1024];
+	FILE	*fp;
+
+	snprintf(p, sizeof(p), "%s/core/user_0/%s", cfs_root, bs);
+	if (mkdir(p, 0755) && errno == EEXIST)
+		return;
+	snprintf(p, sizeof(p), "%s/core/user_0/%s/enable", cfs_root, bs);
+	fp = fopen(p, "w");
+	TEST_ASSERT(fp != NULL);
+	fputs("1\n", fp);
+	fclose(fp);
+}
+
+/*
+ * A fake sysfs FC port: class/fc_host/<host>/port_name, its SCSI host under
+ * a PCI function bound to driver, as Linux lays them out
+ */
+static void fake_fc_host(const char *host, const char *wwn, const char *driver)
+{
+	char	 p[1024], q[1024], pci[64];
+	char	 hex[17];
+	FILE	*fp;
+	int	 i, k = 0;
+
+	snprintf(sysfs_root, sizeof(sysfs_root), "%s/sys", root);
+	for (i = 0; wwn[i]; i++)
+		if (wwn[i] != ':')
+			hex[k++] = wwn[i];
+	hex[k] = '\0';
+	snprintf(pci, sizeof(pci), "0000:0%c:00.0", host[4]);
+	snprintf(p, sizeof(p), "mkdir -p %s/sys/class/fc_host/%s "
+		 "%s/sys/devices/pci0000:00/%s/%s %s/sys/bus/pci/drivers/%s",
+		 root, host, root, pci, host, root, driver);
+	TEST_ASSERT(system(p) == 0);
+	snprintf(p, sizeof(p), "%s/sys/class/fc_host/%s/port_name", root, host);
+	fp = fopen(p, "w");
+	TEST_ASSERT(fp != NULL);
+	fprintf(fp, "0x%s\n", hex);
+	fclose(fp);
+	snprintf(p, sizeof(p), "%s/sys/class/fc_host/%s/device", root, host);
+	snprintf(q, sizeof(q), "../../../devices/pci0000:00/%s/%s", pci, host);
+	TEST_ASSERT(symlink(q, p) == 0);
+	snprintf(p, sizeof(p), "%s/sys/devices/pci0000:00/%s/driver", root, pci);
+	snprintf(q, sizeof(q), "../../../bus/pci/drivers/%s", driver);
+	TEST_ASSERT(symlink(q, p) == 0);
+}
+
+static void fc_setup(void)
+{
+	char	bs[16];
+	int	i;
+
+	fake_setup();
+	for (i = 10; i <= 24; i++) {
+		snprintf(bs, sizeof(bs), "%s%d", i % 10 ? "tape" : "lib", i);
+		add_backstore(bs);
+	}
+	fake_fc_host("host5", FC_A, "fakefc_pci");
+	fab_fc_fabrics[0] = &fabric_fakefc_pci;
+	fab_fc_fabrics[1] = NULL;
+	memset(&conf, 0, sizeof(conf));
+}
+
+static void fc_teardown(void)
+{
+	fab_fc_fabrics[0] = NULL;
+	snprintf(sysfs_root, sizeof(sysfs_root), "/sys");
+	fake_teardown();
+}
+
+static void fc_port(struct fab_conf *c, const char *port)
+{
+	int i;
+
+	c->fc = 1;
+	for (i = 0; i < c->n_fc_ports; i++)
+		if (!strcmp(c->fc_ports[i], port))
+			return;
+	strcpy(c->fc_ports[c->n_fc_ports++], port);
+}
+
+/*
+ * An FC target record as fab_plan() leaves it: library lib with drives
+ * lib+1..lib+drives in slots 1..drives, on port, LUN base base, for init
+ */
+static struct fab_fc_target *fc_lib(struct fab_conf *c, long lib, int drives,
+				    unsigned base, const char *port,
+				    const char *init)
+{
+	struct fab_fc_target	*r = &c->fc_targets[c->n_fc_targets++];
+	int			 k;
+
+	memset(r, 0, sizeof(*r));
+	r->id = lib;
+	r->line = (int)lib;
+	r->n_ports = 1;
+	strcpy(r->ports[0], port);
+	r->lun_base = base;
+	r->n_initiators = 1;
+	strcpy(r->initiators[0], init);
+	r->is_library = 1;
+	for (k = 0; k <= drives; k++) {
+		r->luns[k].id = lib + k;
+		r->luns[k].offset = (unsigned)k;
+		snprintf(r->luns[k].backstore, FAB_BS_MAX, "%s%ld",
+			 k ? "tape" : "lib", lib + k);
+	}
+	r->n_luns = drives + 1;
+	fc_port(c, port);
+	return r;
+}
+
+static const struct fab_acl_plan *plan_acl_named(const struct fab_tpg_plan *pl,
+						 const char *name)
+{
+	int i;
+
+	for (i = 0; i < pl->n_acls; i++)
+		if (!strcmp(pl->acls[i].name, name))
+			return &pl->acls[i];
+	return NULL;
+}
+
+static int plan_maps(const struct fab_acl_plan *a, unsigned mapped,
+		     unsigned tpg_lun)
+{
+	int i;
+
+	for (i = 0; a && i < a->n_maps; i++)
+		if (a->maps[i].mapped_lun == mapped &&
+		    a->maps[i].tpg_lun == tpg_lun)
+			return 1;
+	return 0;
+}
+
+void test_compile_shared_port(void)
+{
+	static struct fab_conf	c;
+	struct fab_tpgs		tpgs;
+	const struct fab_acl_plan *a;
+	unsigned		k;
+
+	memset(&c, 0, sizeof(c));
+	fc_lib(&c, 10, 2, 0, FC_A, FC_I1);
+	fc_lib(&c, 20, 2, 16, FC_A, FC_I1);
+	TEST_ASSERT_(fab_compile_tpgs(&c, &tpgs, err, sizeof(err)) == 0,
+		     "%s", err);
+	/* Two records naming one port: one plan with both libraries */
+	TEST_CHECK(tpgs.n == 1);
+	TEST_CHECK(tpgs.plan[0]->kind == FAB_KIND_FC);
+	TEST_CHECK(!strcmp(tpgs.plan[0]->wwn_dir, FC_A));
+	TEST_CHECK(tpgs.plan[0]->n_luns == 6);
+	TEST_CHECK(tpgs.plan[0]->n_acls == 1);
+	a = plan_acl_named(tpgs.plan[0], FC_I1);
+	TEST_ASSERT(a != NULL);
+	TEST_CHECK(a->n_maps == 6);
+	for (k = 0; k < 3; k++) {
+		TEST_CHECK_(plan_maps(a, k, 10 + k), "lun_%u -> lun_%u", k, 10 + k);
+		TEST_CHECK_(plan_maps(a, 16 + k, 20 + k), "lun_%u -> lun_%u",
+			    16 + k, 20 + k);
+	}
+	fab_free_tpgs(&tpgs);
+
+	/* A port listed twice would give two plans for one TPG */
+	strcpy(c.fc_ports[c.n_fc_ports++], FC_A);
+	TEST_CHECK(fab_compile_tpgs(&c, &tpgs, err, sizeof(err)) != 0);
+	TEST_CHECK_(strstr(err, "two TPG plans for FC port " FC_A) != NULL,
+		    "error: %s", err);
+	fab_free_tpgs(&tpgs);
+
+	/* So would two iSCSI targets of one name */
+	TEST_ASSERT(plan(CONF_TWO, &c, err, sizeof(err)) == 0);
+	strcpy(c.targets[1].wwn, c.targets[0].wwn);
+	TEST_CHECK(fab_compile_tpgs(&c, &tpgs, err, sizeof(err)) != 0);
+	TEST_CHECK_(strstr(err, "two TPG plans for iSCSI target " W10) != NULL,
+		    "error: %s", err);
+	fab_free_tpgs(&tpgs);
+
+	/* Two records giving one initiator the same mapped LUN on a port */
+	memset(&c, 0, sizeof(c));
+	fc_lib(&c, 10, 2, 0, FC_A, FC_I1);
+	fc_lib(&c, 20, 2, 2, FC_A, FC_I1);
+	TEST_CHECK(fab_compile_tpgs(&c, &tpgs, err, sizeof(err)) != 0);
+	TEST_CHECK_(strstr(err, "gets mapped LUN 2 twice") != NULL,
+		    "error: %s", err);
+	fab_free_tpgs(&tpgs);
+}
+
+/* Every line of log naming path, "" when none */
+static int log_names(const char *log, const char *path)
+{
+	const char *l;
+
+	for (l = log; (l = strstr(l, path)); l++)
+		if (l[strlen(path)] == '\n' || l[strlen(path)] == '/' ||
+		    l[strlen(path)] == ' ')
+			return 1;
+	return 0;
+}
+
+void test_apply_shared_port_drive_add(void)
+{
+	char	 p[256], *ops = NULL;
+	size_t	 len = 0;
+	unsigned k;
+
+	fc_setup();
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	fc_lib(&conf, 20, 4, 16, FC_A, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(links_to("fakefc/%s/tpgt_1/acls/" FC_I1 "/lun_16/lun%s",
+			    FC_A, "", "lun_20"));
+	TEST_CHECK(links_to("fakefc/%s/tpgt_1/lun/lun_12/tape12%s", FC_A, "",
+			    "tape12"));
+	/* The iSCSI fabric is left alone by an FC-only configuration */
+	TEST_CHECK(!exists("iscsi%s%s", "", ""));
+
+	/* Library 10 gains drive 13 in slot 3 */
+	conf.fc_targets[0].luns[3].id = 13;
+	conf.fc_targets[0].luns[3].offset = 3;
+	strcpy(conf.fc_targets[0].luns[3].backstore, "tape13");
+	conf.fc_targets[0].n_luns = 4;
+	cfs_fake_log = open_memstream(&ops, &len);
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+
+	snprintf(p, sizeof(p), "mkdir fakefc/%s/tpgt_1/acls/" FC_I1 "/lun_3\n",
+		 FC_A);
+	TEST_CHECK_(strstr(ops, p) != NULL, "lun_3 not mapped:\n%s", ops);
+	/* Library 20's TPG LUNs and mappings: no change at all */
+	for (k = 0; k < 5; k++) {
+		snprintf(p, sizeof(p), "fakefc/%s/tpgt_1/acls/" FC_I1 "/lun_%u",
+			 FC_A, 16 + k);
+		TEST_CHECK_(!log_names(ops, p), "%s touched:\n%s", p, ops);
+		snprintf(p, sizeof(p), "fakefc/%s/tpgt_1/lun/lun_%u", FC_A, 20 + k);
+		TEST_CHECK_(!log_names(ops, p), "%s touched:\n%s", p, ops);
+	}
+	TEST_CHECK_(!strstr(ops, "rmdir "), "something removed:\n%s", ops);
+	free(ops);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+void test_apply_fc_port_state(void)
+{
+	char	*out = NULL, p[256];
+	size_t	 len = 0;
+	FILE	*fp;
+
+	fc_setup();
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* The port apply created is recorded */
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+
+	/* A second apply finds it owned: kept, recorded, not stale */
+	touch("fakefc/%s/tpgt_1/lun/lun_10/marker%s", FC_A, "");
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(exists("fakefc/%s/tpgt_1/lun/lun_10/marker%s", FC_A, ""));
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+
+	/* status lists it */
+	fp = open_memstream(&out, &len);
+	fab_status_all(fp, &conf);
+	fclose(fp);
+	TEST_CHECK_(strstr(out, "{\"fabric\":\"fc\",\"ports\":[{\"port\":\"" FC_A
+			   "\",\"fabric\":\"fakefc\",\"present\":true,\"enabled\":true,")
+		    != NULL, "status: %s", out);
+	TEST_CHECK_(strstr(out, "\"initiators\":[{\"name\":\"" FC_I1
+			   "\",\"present\":true,\"logged_in\":false,\"luns\":["
+			   "{\"lun\":0,\"tpg_lun\":10},{\"lun\":1,\"tpg_lun\":11},"
+			   "{\"lun\":2,\"tpg_lun\":12}]}]}],\"stale\":[]}\n")
+		    != NULL, "status: %s", out);
+	/* No iSCSI line for an FC-only configuration */
+	TEST_CHECK_(!strstr(out, "\"fabric\":\"iscsi\""), "status: %s", out);
+	free(out);
+
+	/* A port no longer configured is stale until apply removes it */
+	conf.n_fc_ports = 0;
+	conf.n_fc_targets = 0;
+	fp = open_memstream(&out, &len);
+	fab_status_all(fp, &conf);
+	fclose(fp);
+	TEST_CHECK_(strstr(out, "\"stale\":[{\"fabric\":\"fakefc\",\"port\":\""
+			   FC_A "\"}]") != NULL, "status: %s", out);
+	free(out);
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK_(!strcmp(state_text(), ""), "state: %s", state_text());
+
+	/* remove deletes it */
+	fc_port(&conf, FC_A);
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+
+	/* A port no fc_host has, or one another driver runs: nothing done */
+	snprintf(p, sizeof(p), "%s", FC_B);
+	fc_port(&conf, p);
+	conf.fc_targets[0].n_ports = 0;		/* every port of the record */
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) != 0);
+	TEST_CHECK_(strstr(err, "FC port " FC_B ": no FC host has this port name")
+		    != NULL, "error: %s", err);
+	fake_fc_host("host6", FC_B, "lpfc");
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) != 0);
+	TEST_CHECK_(strstr(err, "FC port " FC_B " (host6): driver lpfc is not one mhvtl-fabrics exports")
+		    != NULL, "error: %s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+	fc_teardown();
+}
+
+/*
+ * iSCSI and FC in one configuration: one apply builds both, each fabric
+ * keeps its own state lines, remove clears both
+ */
+void test_apply_all_mixed(void)
+{
+	char	*out = NULL;
+	size_t	 len = 0;
+	FILE	*fp;
+
+	fc_setup();
+	TEST_ASSERT(plan(CONF_TWO, &conf, err, sizeof(err)) == 0);
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK_(!strcmp(state_text(), "iscsi " W10 "\niscsi " W30 "\n"
+			    "fakefc " FC_A "\n"), "state: %s", state_text());
+	TEST_CHECK(links_to("iscsi/%s/tpgt_1/acls/" I1 "/lun_1/lun%s", W10, "",
+			    "lun_1"));
+	TEST_CHECK(links_to("fakefc/%s/tpgt_1/acls/" FC_I1 "/lun_1/lun%s", FC_A,
+			    "", "lun_11"));
+	fp = open_memstream(&out, &len);
+	fab_status_all(fp, &conf);
+	fclose(fp);
+	TEST_CHECK_(!strncmp(out, "{\"fabric\":\"iscsi\",", 18) &&
+		    strstr(out, "}\n{\"fabric\":\"fc\",\"ports\":[{\"port\":\"" FC_A),
+		    "status: %s", out);
+	free(out);
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(!exists("iscsi/%s%s", W10, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+	fc_teardown();
+}
+
 TEST_LIST = {
 	{ "parse_full", test_parse_full },
 	{ "parse_field_names_are_loose", test_parse_field_names_are_loose },
@@ -1975,5 +2340,9 @@ TEST_LIST = {
 	{ "state_records_firewall_first", test_state_records_firewall_first },
 	{ "state_keeps_other_fabrics", test_state_keeps_other_fabrics },
 	{ "state_owns_only_created_targets", test_state_owns_only_created_targets },
+	{ "compile_shared_port", test_compile_shared_port },
+	{ "apply_shared_port_drive_add", test_apply_shared_port_drive_add },
+	{ "apply_fc_port_state", test_apply_fc_port_state },
+	{ "apply_all_mixed", test_apply_all_mixed },
 	{ NULL, NULL }
 };

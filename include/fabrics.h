@@ -35,6 +35,12 @@
 #define FAB_MAX_LUNS		64	/* MAX_DEVICES in the handler */
 #define FAB_MAX_DEVS		256
 #define FAB_MAX_NETWORKS	32
+#define FAB_MAX_TPG_LUNS	FAB_MAX_DEVS	/* one TPG, several records */
+/* An FC WWN as configfs names it: "xx:xx:xx:xx:xx:xx:xx:xx" */
+#define FAB_WWN_MAX		24
+#define FAB_MAX_FC_PORTS	16
+#define FAB_MAX_FC_TARGETS	32
+#define FAB_MAX_FC_FABRICS	4
 
 /* ---- fabrics.conf ---- */
 
@@ -79,6 +85,40 @@ struct fab_target {
 	unsigned char demo_seen; /* Flag: have seen demo mode in config */
 };
 
+/*
+ * A device of an FC target. Its TPG LUN is its device.conf ID, so adding or
+ * removing a device never moves another; its mapped LUN is the record's
+ * LUN base plus offset (0 for the changer, the drive slot for a drive), the
+ * layout iSCSI initiators see.
+ */
+struct fab_fc_lun {
+	long		id;
+	unsigned	offset;
+	char		backstore[FAB_BS_MAX];	/* lib<ID> or tape<ID> */
+};
+
+/* An "FC target:" record: one library or standalone drive */
+struct fab_fc_target {
+	long		id;
+	int		line;
+	int		n_ports;	/* 0: every port of the FC record */
+	char		ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
+	unsigned	lun_base;
+	int		lun_base_line;	/* 0: no "LUN base" line */
+	int		n_initiators;
+	char		initiators[FAB_MAX_INITIATORS][FAB_WWN_MAX];
+	/* "Initiator devices": restricted[i] set, initiator i gets only
+	 * devices[i][0..n_devices[i]) */
+	int		restricted[FAB_MAX_INITIATORS];
+	int		devices_line[FAB_MAX_INITIATORS];
+	int		n_devices[FAB_MAX_INITIATORS];
+	long		devices[FAB_MAX_INITIATORS][FAB_MAX_LUNS];
+	/* Filled by fab_plan() from device.conf */
+	int		is_library;
+	int		n_luns;
+	struct fab_fc_lun luns[FAB_MAX_LUNS];
+};
+
 struct fab_conf {
 	int			iscsi;		/* an "iSCSI:" record was seen */
 	char			base_name[FAB_NAME_MAX];	/* "" if not set */
@@ -89,6 +129,11 @@ struct fab_conf {
 	int			n_targets;
 	struct fab_target	targets[FAB_MAX_TARGETS];
 	int			has_secret;	/* any CHAP secret present */
+	int			fc;		/* an "FC:" record was seen */
+	int			n_fc_ports;
+	char			fc_ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
+	int			n_fc_targets;
+	struct fab_fc_target	fc_targets[FAB_MAX_FC_TARGETS];
 };
 
 /*
@@ -153,6 +198,58 @@ int fab_plan(struct fab_conf *conf, const struct fab_topology *topo,
 int fab_device_lun(const struct fab_topology *topo, long id,
 		   struct fab_target *t, char *errbuf, size_t errlen);
 
+/* ---- TPG plans ---- */
+
+/*
+ * What one TPG should hold, compiled from every record naming it: an iSCSI
+ * target record gives one plan; all FC target records naming a port give
+ * that port's plan. apply reconciles a TPG against its plan as a whole, so
+ * libraries sharing a port don't prune each other's LUNs and ACLs.
+ */
+struct fab_mapping {
+	unsigned	mapped_lun;	/* acls/<name>/lun_<mapped_lun> */
+	unsigned	tpg_lun;	/* -> lun/lun_<tpg_lun> */
+};
+
+struct fab_acl_plan {
+	char			 name[FAB_NAME_MAX];
+	const struct fab_auth	*auth;		/* iSCSI CHAP; NULL for FC */
+	int			 n_maps;
+	struct fab_mapping	 maps[FAB_MAX_TPG_LUNS];
+};
+
+enum fab_kind { FAB_KIND_ISCSI, FAB_KIND_FC };
+
+struct fabric_ops;
+
+struct fab_tpg_plan {
+	enum fab_kind		 kind;
+	/* iSCSI: fabric_iscsi; FC: NULL until the port's driver is known */
+	const struct fabric_ops	*ops;
+	char			 wwn_dir[FAB_NAME_MAX];	/* <fabric>/<wwn_dir> */
+	const struct fab_target	*target;	/* iSCSI: its record */
+	int			 n_luns;
+	struct fab_lun		 luns[FAB_MAX_TPG_LUNS];	/* lun = TPG LUN */
+	int			 n_acls;
+	struct fab_acl_plan	*acls;
+};
+
+/* Plans are allocated: a shared FC plan can exceed FAB_MAX_LUNS */
+struct fab_tpgs {
+	int			 n;
+	struct fab_tpg_plan	**plan;
+};
+
+/*
+ * Compile a planned configuration (fab_plan()) into TPG plans: iSCSI
+ * targets first, in record order, then FC ports in the order of the FC
+ * record. (kind, wwn_dir) is unique across plans. 0, or -1 with errbuf.
+ * fab_free_tpgs() frees them, also after a failure.
+ */
+int fab_compile_tpgs(const struct fab_conf *conf, struct fab_tpgs *tpgs,
+		     char *errbuf, size_t errlen);
+void fab_free_tpgs(struct fab_tpgs *tpgs);
+
 /* ---- LIO configfs engine ---- */
 
 /*
@@ -176,19 +273,31 @@ struct fabric_ops {
 	 * starting with '.' or names holding '/'.
 	 */
 	int		(*valid_wwn)(const char *wwn);
+	/* FC: the PCI driver whose ports this fabric exports; NULL for iSCSI */
+	const char	*driver;
 	/* Create configured endpoints under tpg and remove others */
 	int		(*apply_endpoints)(const char *tpg,
 					   const struct fab_conf *conf);
 	/* TPG attributes and parameters; on a re-run the TPG is enabled */
-	int		(*apply_tpg)(const char *tpg, const struct fab_target *t);
+	int		(*apply_tpg)(const char *tpg,
+				     const struct fab_tpg_plan *plan);
 	/* Per-ACL attributes and authentication */
 	int		(*apply_acl)(const char *acl,
-				     const struct fab_auth *auth);
+				     const struct fab_acl_plan *acl_plan);
 	/* Write the endpoints of tpg as a JSON array value */
 	void		(*status_endpoints)(FILE *out, const char *tpg);
 };
 
 extern const struct fabric_ops fabric_iscsi;
+
+/*
+ * The FC fabrics, NULL-terminated. An FC port is exported by the one whose
+ * driver is bound to the port's PCI function.
+ */
+extern const struct fabric_ops *fab_fc_fabrics[FAB_MAX_FC_FABRICS + 1];
+
+/* sysfs root, normally /sys, where FC ports are found; tests change it */
+extern char sysfs_root[512];
 
 /*
  * configfs root, normally /sys/kernel/config/target. Tests point it at a
@@ -219,13 +328,22 @@ extern int fab_force;
 /* State file listing the targets this tool created, for remove */
 extern char fab_state_path[512];
 
-/* 0, -1 on failure, -2 when refused (see fab_force) */
+/*
+ * fab_apply() applies conf's iSCSI target records through ops;
+ * fab_apply_all() applies every TPG plan, each through its fabric, under one
+ * persistent reservation check. 0, -1 on failure, -2 when refused (see
+ * fab_force).
+ */
 int fab_apply(const struct fabric_ops *ops, const struct fab_conf *conf,
 	      char *errbuf, size_t errlen);
+int fab_apply_all(const struct fab_conf *conf, char *errbuf, size_t errlen);
 int fab_remove(const struct fabric_ops *ops, const struct fab_conf *conf,
 	       char *errbuf, size_t errlen);
 void fab_status(FILE *out, const struct fabric_ops *ops,
 		const struct fab_conf *conf);
+/* Every fabric: iSCSI as fab_remove() and fab_status(), plus FC ports */
+int fab_remove_all(const struct fab_conf *conf, char *errbuf, size_t errlen);
+void fab_status_all(FILE *out, const struct fab_conf *conf);
 
 /* ---- nftables source address filter (usr/fabrics_nft.c) ---- */
 

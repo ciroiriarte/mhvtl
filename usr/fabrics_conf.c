@@ -1012,3 +1012,217 @@ int fab_device_lun(const struct fab_topology *topo, long id,
 	set_err(errbuf, errlen, 0, "device %ld has no LUN", id);
 	return -1;
 }
+
+/* ---- TPG plans ---- */
+
+void fab_free_tpgs(struct fab_tpgs *tpgs)
+{
+	int i;
+
+	for (i = 0; i < tpgs->n; i++) {
+		free(tpgs->plan[i]->acls);
+		free(tpgs->plan[i]);
+	}
+	free(tpgs->plan);
+	tpgs->n = 0;
+	tpgs->plan = NULL;
+}
+
+static struct fab_tpg_plan *new_plan(struct fab_tpgs *tpgs, enum fab_kind kind,
+				     const char *wwn_dir)
+{
+	struct fab_tpg_plan	*pl, **v;
+
+	v = realloc(tpgs->plan, (tpgs->n + 1) * sizeof(*v));
+	if (!v)
+		return NULL;
+	tpgs->plan = v;
+	pl = calloc(1, sizeof(*pl));
+	if (!pl)
+		return NULL;
+	pl->kind = kind;
+	snprintf(pl->wwn_dir, sizeof(pl->wwn_dir), "%s", wwn_dir);
+	tpgs->plan[tpgs->n++] = pl;
+	return pl;
+}
+
+static struct fab_acl_plan *plan_acl(struct fab_tpg_plan *pl, const char *name)
+{
+	struct fab_acl_plan	*a;
+	int			 i;
+
+	for (i = 0; i < pl->n_acls; i++)
+		if (!strcmp(pl->acls[i].name, name))
+			return &pl->acls[i];
+	a = realloc(pl->acls, (pl->n_acls + 1) * sizeof(*a));
+	if (!a)
+		return NULL;
+	pl->acls = a;
+	a = &pl->acls[pl->n_acls++];
+	memset(a, 0, sizeof(*a));
+	snprintf(a->name, sizeof(a->name), "%s", name);
+	return a;
+}
+
+static int plan_lun(struct fab_tpg_plan *pl, unsigned lun, const char *bs,
+		    char *errbuf, size_t errlen)
+{
+	int i;
+
+	for (i = 0; i < pl->n_luns; i++)
+		if (pl->luns[i].lun == lun) {
+			set_err(errbuf, errlen, 0,
+				"%s: two backstores on TPG LUN %u", pl->wwn_dir,
+				lun);
+			return -1;
+		}
+	if (pl->n_luns == FAB_MAX_TPG_LUNS) {
+		set_err(errbuf, errlen, 0, "%s: more than %d LUNs", pl->wwn_dir,
+			FAB_MAX_TPG_LUNS);
+		return -1;
+	}
+	pl->luns[pl->n_luns].lun = lun;
+	snprintf(pl->luns[pl->n_luns].backstore, FAB_BS_MAX, "%s", bs);
+	pl->n_luns++;
+	return 0;
+}
+
+static int plan_map(struct fab_tpg_plan *pl, struct fab_acl_plan *a,
+		    unsigned mapped, unsigned tpg_lun, int line,
+		    char *errbuf, size_t errlen)
+{
+	int i;
+
+	for (i = 0; i < a->n_maps; i++)
+		if (a->maps[i].mapped_lun == mapped) {
+			set_err(errbuf, errlen, line,
+				"initiator %s gets mapped LUN %u twice on %s",
+				a->name, mapped, pl->wwn_dir);
+			return -1;
+		}
+	if (a->n_maps == FAB_MAX_TPG_LUNS) {
+		set_err(errbuf, errlen, line, "initiator %s: more than %d LUNs",
+			a->name, FAB_MAX_TPG_LUNS);
+		return -1;
+	}
+	a->maps[a->n_maps].mapped_lun = mapped;
+	a->maps[a->n_maps].tpg_lun = tpg_lun;
+	a->n_maps++;
+	return 0;
+}
+
+static int fc_on_port(const struct fab_fc_target *r, const char *port)
+{
+	int i;
+
+	for (i = 0; i < r->n_ports; i++)
+		if (!strcmp(r->ports[i], port))
+			return 1;
+	return !r->n_ports;
+}
+
+static int fc_wants(const struct fab_fc_target *r, int k, long id)
+{
+	int i;
+
+	if (!r->restricted[k])
+		return 1;
+	for (i = 0; i < r->n_devices[k]; i++)
+		if (r->devices[k][i] == id)
+			return 1;
+	return 0;
+}
+
+/* Every FC target record naming port, merged into one plan */
+static int compile_fc_port(const struct fab_conf *conf, const char *port,
+			   struct fab_tpgs *tpgs, char *errbuf, size_t errlen)
+{
+	struct fab_tpg_plan	*pl = NULL;
+	int			 i, j, k;
+
+	for (i = 0; i < conf->n_fc_targets; i++) {
+		const struct fab_fc_target *r = &conf->fc_targets[i];
+
+		if (!fc_on_port(r, port))
+			continue;
+		if (!pl && !(pl = new_plan(tpgs, FAB_KIND_FC, port)))
+			goto nomem;
+		for (j = 0; j < r->n_luns; j++)
+			if (plan_lun(pl, (unsigned)r->luns[j].id,
+				     r->luns[j].backstore, errbuf, errlen))
+				return -1;
+		for (k = 0; k < r->n_initiators; k++) {
+			struct fab_acl_plan *a = plan_acl(pl, r->initiators[k]);
+
+			if (!a)
+				goto nomem;
+			for (j = 0; j < r->n_luns; j++)
+				if (fc_wants(r, k, r->luns[j].id) &&
+				    plan_map(pl, a, r->lun_base + r->luns[j].offset,
+					     (unsigned)r->luns[j].id, r->line,
+					     errbuf, errlen))
+					return -1;
+		}
+	}
+	return 0;
+nomem:
+	set_err(errbuf, errlen, 0, "out of memory");
+	return -1;
+}
+
+int fab_compile_tpgs(const struct fab_conf *conf, struct fab_tpgs *tpgs,
+		     char *errbuf, size_t errlen)
+{
+	int i, j, k;
+
+	tpgs->n = 0;
+	tpgs->plan = NULL;
+
+	/* iSCSI: one plan per target, mapped LUN = TPG LUN */
+	for (i = 0; i < conf->n_targets; i++) {
+		const struct fab_target	*t = &conf->targets[i];
+		struct fab_tpg_plan	*pl = new_plan(tpgs, FAB_KIND_ISCSI, t->wwn);
+
+		if (!pl)
+			goto nomem;
+		pl->target = t;
+		for (j = 0; j < t->n_luns; j++)
+			if (plan_lun(pl, t->luns[j].lun, t->luns[j].backstore,
+				     errbuf, errlen))
+				return -1;
+		for (k = 0; k < t->n_initiators; k++) {
+			struct fab_acl_plan *a = plan_acl(pl, t->initiators[k]);
+
+			if (!a)
+				goto nomem;
+			a->auth = fab_initiator_auth(t, k);
+			for (j = 0; j < t->n_luns; j++)
+				if (plan_map(pl, a, t->luns[j].lun,
+					     t->luns[j].lun, t->line, errbuf,
+					     errlen))
+					return -1;
+		}
+	}
+
+	for (i = 0; i < conf->n_fc_ports; i++)
+		if (compile_fc_port(conf, conf->fc_ports[i], tpgs, errbuf,
+				    errlen))
+			return -1;
+
+	for (i = 0; i < tpgs->n; i++)
+		for (j = 0; j < i; j++)
+			if (tpgs->plan[i]->kind == tpgs->plan[j]->kind &&
+			    !strcmp(tpgs->plan[i]->wwn_dir,
+				    tpgs->plan[j]->wwn_dir)) {
+				set_err(errbuf, errlen, 0,
+					"two TPG plans for %s %s",
+					tpgs->plan[i]->kind == FAB_KIND_FC ?
+					"FC port" : "iSCSI target",
+					tpgs->plan[i]->wwn_dir);
+				return -1;
+			}
+	return 0;
+nomem:
+	set_err(errbuf, errlen, 0, "out of memory");
+	return -1;
+}

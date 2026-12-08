@@ -20,6 +20,7 @@
  * unchanged LUN is not dropped. Targets are tracked in a state file, so a
  * target whose record was deleted from fabrics.conf is still removed.
  */
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -44,6 +45,9 @@ FILE *cfs_fake_log;
 int fab_wait_seconds = -1;
 int fab_force;
 char fab_state_path[512] = "/run/mhvtl/fabrics.state";
+char sysfs_root[512] = "/sys";
+/* Filled in as FC fabrics are added */
+const struct fabric_ops *fab_fc_fabrics[FAB_MAX_FC_FABRICS + 1];
 
 #define TPG	"tpgt_1"
 #define PATHLEN	1024
@@ -335,18 +339,36 @@ static int parse_lun_dir(const char *name, unsigned *lun)
 	return 0;
 }
 
-static int target_has_lun(const struct fab_target *t, unsigned lun)
+/* Whether TPG LUN lun is in plan ctx */
+static int plan_has_lun(const void *ctx, unsigned lun)
 {
+	const struct fab_tpg_plan *pl = ctx;
 	int i;
 
-	for (i = 0; i < t->n_luns; i++)
-		if (t->luns[i].lun == lun)
+	for (i = 0; i < pl->n_luns; i++)
+		if (pl->luns[i].lun == lun)
 			return 1;
 	return 0;
 }
 
-/* Remove the lun_<N> groups in dir (a TPG lun/ or an ACL) the target lacks */
-static void prune_luns(const char *dir, const struct fab_target *t)
+/* Whether mapped LUN lun is in ACL plan ctx */
+static int acl_has_lun(const void *ctx, unsigned lun)
+{
+	const struct fab_acl_plan *a = ctx;
+	int i;
+
+	for (i = 0; i < a->n_maps; i++)
+		if (a->maps[i].mapped_lun == lun)
+			return 1;
+	return 0;
+}
+
+/*
+ * Remove the lun_<N> groups in dir (a TPG lun/ or an ACL) that keep(ctx, N)
+ * doesn't want; all of them when keep is NULL
+ */
+static void prune_luns(const char *dir, int (*keep)(const void *, unsigned),
+		       const void *ctx)
 {
 	DIR		*d = opendir(dir);
 	struct dirent	*e;
@@ -357,8 +379,7 @@ static void prune_luns(const char *dir, const struct fab_target *t)
 	while ((e = readdir(d))) {
 		char p[PATHLEN];
 
-		if (parse_lun_dir(e->d_name, &lun) ||
-		    (t && target_has_lun(t, lun)))
+		if (parse_lun_dir(e->d_name, &lun) || (keep && keep(ctx, lun)))
 			continue;
 		if (mkpath(p, "%s/%s", dir, e->d_name))
 			continue;
@@ -370,7 +391,7 @@ static void prune_luns(const char *dir, const struct fab_target *t)
 
 static void remove_acl(const char *acl)
 {
-	prune_luns(acl, NULL);
+	prune_luns(acl, NULL, NULL);
 	cfs_rmdir(acl);
 }
 
@@ -399,15 +420,15 @@ static time_t now(void)
  * device on the phase 1 VMs. Wait for all of them so a target never goes live
  * with drives missing; by default 3 s per LUN, at least 60 s.
  */
-static int wait_backstores(const struct fab_conf *conf, char *errbuf,
+static int wait_backstores(const struct fab_tpgs *tpgs, char *errbuf,
 			   size_t errlen)
 {
 	time_t	deadline;
 	int	i, j, wait = fab_wait_seconds, n = 0;
 
 	if (wait < 0) {
-		for (i = 0; i < conf->n_targets; i++)
-			n += conf->targets[i].n_luns;
+		for (i = 0; i < tpgs->n; i++)
+			n += tpgs->plan[i]->n_luns;
 		wait = 3 * n > 60 ? 3 * n : 60;
 	}
 	deadline = now() + wait;
@@ -415,10 +436,10 @@ static int wait_backstores(const struct fab_conf *conf, char *errbuf,
 	for (;;) {
 		const char *missing = NULL;
 
-		for (i = 0; i < conf->n_targets && !missing; i++)
-			for (j = 0; j < conf->targets[i].n_luns; j++)
-				if (!backstore_ready(conf->targets[i].luns[j].backstore)) {
-					missing = conf->targets[i].luns[j].backstore;
+		for (i = 0; i < tpgs->n && !missing; i++)
+			for (j = 0; j < tpgs->plan[i]->n_luns; j++)
+				if (!backstore_ready(tpgs->plan[i]->luns[j].backstore)) {
+					missing = tpgs->plan[i]->luns[j].backstore;
 					break;
 				}
 		if (!missing)
@@ -455,6 +476,24 @@ static int conf_has_wwn(const struct fab_conf *conf, const char *wwn)
 
 	for (i = 0; i < conf->n_targets; i++)
 		if (!strcmp(conf->targets[i].wwn, wwn))
+			return 1;
+	return 0;
+}
+
+/* The plans of one fabric, in plan order */
+struct run {
+	const struct fabric_ops	*ops;
+	int			 n;
+	struct fab_tpg_plan	**plan;
+	struct owned		 o;
+};
+
+static int run_has_wwn(const struct run *r, const char *wwn)
+{
+	int i;
+
+	for (i = 0; i < r->n; i++)
+		if (!strcmp(r->plan[i]->wwn_dir, wwn))
 			return 1;
 	return 0;
 }
@@ -530,15 +569,14 @@ static int target_exists(const struct fabric_ops *ops, const char *wwn)
 }
 
 /*
- * Record the configured targets this tool owns (all of them when
+ * Record the planned targets of r this tool owns (all of them when
  * ops->own_existing), plus any owned target that is still in configfs
  * although it should be gone, so a later remove retries it, whether the
- * nftables table may be loaded, and the other fabrics' lines. conf may be
- * NULL: no target configured.
+ * nftables table may be loaded, and the other fabrics' lines.
  */
-static int state_write(const struct fabric_ops *ops, const struct fab_conf *conf,
-		       const struct owned *old, int fw)
+static int state_write(const struct run *r, const struct owned *old, int fw)
 {
+	const struct fabric_ops *ops = r->ops;
 	char	 tmp[PATHLEN];
 	FILE	*fp;
 	int	 i;
@@ -559,12 +597,12 @@ static int state_write(const struct fabric_ops *ops, const struct fab_conf *conf
 		fprintf(fp, "nft %s\n", FAB_NFT_TABLE);
 	for (i = 0; old && i < old->n_other; i++)
 		fprintf(fp, "%s\n", old->other[i]);
-	for (i = 0; conf && i < conf->n_targets; i++)
+	for (i = 0; i < r->n; i++)
 		if (ops->own_existing ||
-		    (old && is_owned(old, conf->targets[i].wwn)))
-			fprintf(fp, "%s %s\n", ops->name, conf->targets[i].wwn);
+		    (old && is_owned(old, r->plan[i]->wwn_dir)))
+			fprintf(fp, "%s %s\n", ops->name, r->plan[i]->wwn_dir);
 	for (i = 0; old && i < old->n; i++)
-		if ((!conf || !conf_has_wwn(conf, old->wwn[i])) &&
+		if (!run_has_wwn(r, old->wwn[i]) &&
 		    target_exists(ops, old->wwn[i]))
 			fprintf(fp, "%s %s\n", ops->name, old->wwn[i]);
 	if (fclose(fp))
@@ -601,7 +639,7 @@ static void remove_target(const struct fabric_ops *ops, const char *wwn)
 		closedir(d);
 	}
 	if (!mkpath(p, "%s/lun", tpg))
-		prune_luns(p, NULL);
+		prune_luns(p, NULL, NULL);
 	if (!mkpath(p, "%s/np", tpg) && (d = opendir(p))) {
 		while ((e = readdir(d))) {
 			char np[PATHLEN];
@@ -646,7 +684,9 @@ int fab_remove(const struct fabric_ops *ops, const struct fab_conf *conf,
 		return -1;
 	/* Every owned target is gone: keep only other fabrics' lines */
 	if (o.n_other || o.other_lost) {
-		if (state_write(ops, NULL, &o, 0)) {
+		struct run none = { .ops = ops };
+
+		if (state_write(&none, &o, 0)) {
 			set_err(errbuf, errlen, "cannot write %s: %s",
 				fab_state_path, strerror(errno));
 			return -1;
@@ -734,21 +774,114 @@ static int lun_backstore(const char *lundir, char *path, char *name,
 	return r;
 }
 
-static int has_initiator(const struct fab_target *t, const char *iqn)
+/* Whether dir holds a symlink whose target's last component is want_base */
+static int links_to_base(const char *dir, const char *want_base)
+{
+	DIR		*d = opendir(dir);
+	struct dirent	*e;
+	int		 found = 0;
+
+	if (!d)
+		return 0;
+	while (!found && (e = readdir(d))) {
+		char		 p[PATHLEN], l[PATHLEN];
+		const char	*base;
+		ssize_t		 n;
+
+		if (mkpath(p, "%s/%s", dir, e->d_name))
+			continue;
+		n = readlink(p, l, sizeof(l) - 1);
+		if (n < 0)
+			continue;
+		l[n] = '\0';
+		base = strrchr(l, '/');
+		base = base ? base + 1 : l;
+		found = !strcmp(base, want_base);
+	}
+	closedir(d);
+	return found;
+}
+
+static const struct fab_acl_plan *find_acl(const struct fab_tpg_plan *pl,
+					   const char *name)
 {
 	int i;
 
-	for (i = 0; i < t->n_initiators; i++)
-		if (!strcmp(t->initiators[i], iqn))
+	for (i = 0; pl && i < pl->n_acls; i++)
+		if (!strcmp(pl->acls[i].name, name))
+			return &pl->acls[i];
+	return NULL;
+}
+
+static int has_map(const struct fab_acl_plan *a, unsigned mapped,
+		   unsigned tpg_lun)
+{
+	int i;
+
+	for (i = 0; a && i < a->n_maps; i++)
+		if (a->maps[i].mapped_lun == mapped &&
+		    a->maps[i].tpg_lun == tpg_lun)
 			return 1;
 	return 0;
 }
 
 /*
- * Check TPG LUN <lun> of tpg (target wwn), which apply removes or relinks.
- * Removing a mapped LUN, directly or by unlinking the TPG LUN, frees every
- * registration of that node ACL on the device, and the reservation if it
- * holds one:
+ * The mapped LUNs of ACL acl in tpg that link TPG LUN lun: their numbers in
+ * mapped[0..max), found by the link, not the name. -1 with errno.
+ */
+static int acl_maps(const char *tpg, const char *acl, unsigned lun,
+		    unsigned *mapped, int max)
+{
+	char		 p[PATHLEN], want[32];
+	DIR		*d;
+	struct dirent	*e;
+	unsigned	 m;
+	int		 n = 0;
+
+	snprintf(want, sizeof(want), "lun_%u", lun);
+	if (mkpath(p, "%s/acls/%s", tpg, acl) || !(d = opendir(p)))
+		return -1;
+	while (n < max && (e = readdir(d))) {
+		char ml[PATHLEN];
+
+		if (!parse_lun_dir(e->d_name, &m) &&
+		    !mkpath(ml, "%s/%s", p, e->d_name) && links_to_base(ml, want))
+			mapped[n++] = m;
+	}
+	closedir(d);
+	return n;
+}
+
+/*
+ * Whether an ACL of keep maps TPG LUN lun under a number planned lacks for
+ * it, so apply unlinks that mapping although the LUN stays (a changed
+ * LUN base or Initiator devices line). Unreadable ACLs count as yes.
+ */
+static int drops_mapping(const char *tpg, unsigned lun,
+			 const struct fab_tpg_plan *planned,
+			 const struct fab_tpg_plan *keep)
+{
+	unsigned	mapped[FAB_MAX_TPG_LUNS];
+	int		i, k, n;
+
+	for (i = 0; i < keep->n_acls; i++) {
+		n = acl_maps(tpg, keep->acls[i].name, lun, mapped,
+			     FAB_MAX_TPG_LUNS);
+		if (n < 0 && errno != ENOENT)
+			return 1;
+		for (k = 0; k < n; k++)
+			if (!has_map(find_acl(planned, keep->acls[i].name),
+				     mapped[k], lun))
+				return 1;
+	}
+	return 0;
+}
+
+/*
+ * Check TPG LUN <lun> of tpg (target wwn): apply removes or relinks it
+ * (moves), or unlinks mappings to it. Removing a mapped LUN, directly or by
+ * unlinking the TPG LUN, frees every registration of that node ACL on the
+ * device, and the reservation if it holds one:
  * https://github.com/torvalds/linux/blob/v6.12/drivers/target/target_core_device.c#L448
  * https://github.com/torvalds/linux/blob/v6.12/drivers/target/target_core_pr.c#L1343-L1380
  * They can't be written back while the backstore is exported
@@ -757,25 +890,28 @@ static int has_initiator(const struct fab_target *t, const char *iqn)
  * APTPL records name the old mapped and TPG LUNs, which must both match
  * (https://github.com/torvalds/linux/blob/v6.12/drivers/target/target_core_pr.c#L950-L954).
  *
- * Counted: lines of this fabric naming an initiator whose ACL maps the LUN
- * and that keep, the same target ID in the new configuration, still lists.
- * Assumes ACL lun_<N> maps TPG lun_<N>, as in every target apply builds.
+ * Counted: lines of this fabric naming an initiator whose ACL maps the LUN,
+ * under a mapping apply removes, and that keep, the plan of the same TPG
+ * (or of the target it was) in the new configuration, still lists.
  * Linux v6.12 prints one line per registration, up to 383 characters,
  * "<fabric> Node: <initiator>[,i,0x<ISID>] Key: ...", and silently stops
  * when the page (4096 bytes) is full:
  * https://github.com/torvalds/linux/blob/v6.12/drivers/target/target_core_configfs.c#L1935-L1974
  */
 static void check_lun(const struct fabric_ops *ops, const char *wwn,
-		      const char *tpg, unsigned lun,
-		      const struct fab_target *keep, char *errbuf,
+		      const char *tpg, unsigned lun, int moves,
+		      const struct fab_tpg_plan *planned,
+		      const struct fab_tpg_plan *keep, char *errbuf,
 		      size_t errlen, int *bad)
 {
 	char		 p[PATHLEN], path[PATHLEN], bs[PATHLEN], buf[4096];
 	char		 regs[4096] = "", *line, *save;
 	size_t		 flen = strlen(ops->name);
-	struct stat	 st;
-	int		 r;
+	unsigned	 mapped[FAB_MAX_TPG_LUNS];
+	int		 r, k, n;
 
+	if (!moves && !drops_mapping(tpg, lun, planned, keep))
+		return;
 	if (mkpath(p, "%s/lun/lun_%u", tpg, lun) ||
 	    (r = lun_backstore(p, path, bs, sizeof(bs))) < 0) {
 		pr_fail(errbuf, errlen, bad,
@@ -805,29 +941,32 @@ static void check_lun(const struct fabric_ops *ops, const char *wwn,
 	     line = strtok_r(NULL, "\n", &save)) {
 		char	 iqn[FAB_NAME_MAX];
 		char	*node = strstr(line, " Node: ");
-		size_t	 n;
+		size_t	 len;
 
 		if (!node || (size_t)(node - line) != flen ||
 		    strncasecmp(line, ops->name, flen))
 			continue;
 		node += strlen(" Node: ");
-		n = strcspn(node, ", ");
-		if (!n || n >= sizeof(iqn))
+		len = strcspn(node, ", ");
+		if (!len || len >= sizeof(iqn))
 			continue;
-		memcpy(iqn, node, n);
-		iqn[n] = '\0';
-		if (!has_initiator(keep, iqn))
+		memcpy(iqn, node, len);
+		iqn[len] = '\0';
+		if (!find_acl(keep, iqn))
 			continue;
-		if (mkpath(p, "%s/acls/%s/lun_%u", tpg, iqn, lun) ||
-		    lstat(p, &st)) {
-			if (errno != ENOENT)	/* ENOENT: not mapped */
+		n = acl_maps(tpg, iqn, lun, mapped, FAB_MAX_TPG_LUNS);
+		if (n < 0) {
+			if (errno != ENOENT)	/* ENOENT: no ACL */
 				pr_fail(errbuf, errlen, bad,
 					"%s LUN %u: cannot check the ACL of %s: %s",
 					wwn, lun, iqn, strerror(errno));
 			continue;
 		}
-		if (S_ISDIR(st.st_mode) &&
-		    strlen(regs) + strlen(line) + 2 < sizeof(regs)) {
+		for (k = 0; k < n; k++)
+			if (moves ||
+			    !has_map(find_acl(planned, iqn), mapped[k], lun))
+				break;
+		if (k < n && strlen(regs) + strlen(line) + 2 < sizeof(regs)) {
 			strcat(regs, " ");
 			strcat(regs, line);
 		}
@@ -839,15 +978,84 @@ static void check_lun(const struct fabric_ops *ops, const char *wwn,
 			wwn, lun, bs, regs);
 }
 
+/* Whether planned links TPG LUN lun to a backstore other than lundir's */
+static int lun_moves(const struct fab_tpg_plan *planned, const char *lundir,
+		     unsigned lun)
+{
+	char	bs[PATHLEN], path[PATHLEN];
+	int	i;
+
+	for (i = 0; planned && i < planned->n_luns; i++)
+		if (planned->luns[i].lun == lun &&
+		    !lun_backstore(lundir, path, bs, sizeof(bs)) &&
+		    !strcmp(bs, planned->luns[i].backstore))
+			return 0;
+	return 1;
+}
+
 /*
- * Check every lun_<N> of the TPG of wwn that apply removes or relinks.
- * planned: the target's new configuration (NULL: the target goes); keep: the
- * configured target with the same ID (NULL: none, nothing to protect).
+ * List on out each mapping of an initiator keep still lists that apply
+ * removes: its mapped LUN goes or is renumbered, or its TPG LUN moves
+ */
+static void list_mapping_changes(FILE *out, const char *wwn, const char *tpg,
+				 const struct fab_tpg_plan *planned,
+				 const struct fab_tpg_plan *keep)
+{
+	int i;
+
+	for (i = 0; i < keep->n_acls; i++) {
+		const char	*name = keep->acls[i].name;
+		char		 p[PATHLEN];
+		DIR		*d;
+		struct dirent	*e;
+		unsigned	 m, t;
+
+		if (mkpath(p, "%s/acls/%s", tpg, name) || !(d = opendir(p)))
+			continue;
+		while ((e = readdir(d))) {
+			char		 ml[PATHLEN], ld[PATHLEN], l[PATHLEN];
+			const char	*base;
+			struct dirent	*f;
+			DIR		*md;
+
+			if (parse_lun_dir(e->d_name, &m) ||
+			    mkpath(ml, "%s/%s", p, e->d_name) ||
+			    !(md = opendir(ml)))
+				continue;
+			while ((f = readdir(md))) {
+				char	 lp[PATHLEN];
+				ssize_t	 n;
+
+				if (mkpath(lp, "%s/%s", ml, f->d_name) ||
+				    (n = readlink(lp, l, sizeof(l) - 1)) < 0)
+					continue;
+				l[n] = '\0';
+				base = strrchr(l, '/');
+				base = base ? base + 1 : l;
+				if (parse_lun_dir(base, &t) ||
+				    mkpath(ld, "%s/lun/%s", tpg, base))
+					continue;
+				if (lun_moves(planned, ld, t) ||
+				    !has_map(find_acl(planned, name), m, t))
+					fprintf(out, "%s: initiator %s loses mapped LUN %u (TPG LUN %u)\n",
+						wwn, name, m, t);
+			}
+			closedir(md);
+		}
+		closedir(d);
+	}
+}
+
+/*
+ * Check every lun_<N> of the TPG of wwn that apply removes, relinks or
+ * unmaps. planned: the TPG's new plan (NULL: the TPG goes); keep: the plan
+ * of the same target in the new configuration (NULL: none, nothing to
+ * protect). With events, also list the mapping changes there.
  */
 static void check_tpg(const struct fabric_ops *ops, const char *wwn,
-		      const struct fab_target *planned,
-		      const struct fab_target *keep, char *errbuf,
-		      size_t errlen, int *bad)
+		      const struct fab_tpg_plan *planned,
+		      const struct fab_tpg_plan *keep, char *errbuf,
+		      size_t errlen, int *bad, FILE *events)
 {
 	char		 tpg[PATHLEN], p[PATHLEN];
 	DIR		*d;
@@ -863,37 +1071,33 @@ static void check_tpg(const struct fabric_ops *ops, const char *wwn,
 		return;
 	}
 	while (keep && (errno = 0, (e = readdir(d)))) {
-		char	bs[PATHLEN], ld[PATHLEN], path[PATHLEN];
-		int	i, moves = 1;
+		char ld[PATHLEN];
 
-		if (parse_lun_dir(e->d_name, &lun))
+		if (parse_lun_dir(e->d_name, &lun) ||
+		    mkpath(ld, "%s/%s", p, e->d_name))
 			continue;
-		for (i = 0; planned && i < planned->n_luns; i++)
-			if (planned->luns[i].lun == lun &&
-			    !mkpath(ld, "%s/%s", p, e->d_name) &&
-			    !lun_backstore(ld, path, bs, sizeof(bs)) &&
-			    !strcmp(bs, planned->luns[i].backstore))
-				moves = 0;
-		if (moves)
-			check_lun(ops, wwn, tpg, lun, keep, errbuf, errlen, bad);
+		check_lun(ops, wwn, tpg, lun, lun_moves(planned, ld, lun),
+			  planned, keep, errbuf, errlen, bad);
 	}
 	if (keep && errno)	/* readdir() failed */
 		pr_fail(errbuf, errlen, bad, "%s: cannot list LUNs: %s", wwn,
 			strerror(errno));
 	closedir(d);
+	if (keep && events)
+		list_mapping_changes(events, wwn, tpg, planned, keep);
 }
 
 /*
- * The configured target that maps a backstore the TPG tpg links to, so a
- * renamed target keeps its ID. *err: errno when a LUN can't be read.
+ * The planned TPG that maps a backstore the TPG tpg links to, so a renamed
+ * target keeps its ID. *err: errno when a LUN can't be read.
  */
-static const struct fab_target *match_target(const struct fab_conf *conf,
+static const struct fab_tpg_plan *match_plan(const struct run *r,
 					     const char *tpg, int *err)
 {
 	char		 p[PATHLEN];
 	DIR		*d;
 	struct dirent	*e;
-	const struct fab_target *t = NULL;
+	const struct fab_tpg_plan *t = NULL;
 
 	*err = 0;
 	if (mkpath(p, "%s/lun", tpg) || !(d = opendir(p))) {
@@ -903,21 +1107,21 @@ static const struct fab_target *match_target(const struct fab_conf *conf,
 	}
 	while (!t && (errno = 0, (e = readdir(d)))) {
 		char	ld[PATHLEN], path[PATHLEN], bs[PATHLEN] = "";
-		int	i, j, r;
+		int	i, j, rc;
 
 		if (e->d_name[0] == '.')
 			continue;
 		if (mkpath(ld, "%s/%s", p, e->d_name) ||
-		    (r = lun_backstore(ld, path, bs, sizeof(bs))) < 0) {
+		    (rc = lun_backstore(ld, path, bs, sizeof(bs))) < 0) {
 			*err = errno;
 			continue;
 		}
-		if (r)		/* links nowhere */
+		if (rc)		/* links nowhere */
 			continue;
-		for (i = 0; !t && i < conf->n_targets; i++)
-			for (j = 0; j < conf->targets[i].n_luns; j++)
-				if (!strcmp(conf->targets[i].luns[j].backstore, bs))
-					t = &conf->targets[i];
+		for (i = 0; !t && i < r->n; i++)
+			for (j = 0; j < r->plan[i]->n_luns; j++)
+				if (!strcmp(r->plan[i]->luns[j].backstore, bs))
+					t = r->plan[i];
 	}
 	if (!t && errno)	/* readdir() failed */
 		*err = errno;
@@ -926,45 +1130,44 @@ static const struct fab_target *match_target(const struct fab_conf *conf,
 }
 
 /*
- * Before changing anything: refuse when a LUN apply removes or relinks
- * would drop registrations of an initiator the configuration still lists
- * for that target ID, or when that can't be ruled out, unless fab_force.
- * Initiators and target records deleted from the configuration lose theirs
- * without a check. Nothing locks out a PERSISTENT RESERVE OUT while apply
- * runs, so one made after this check can still be lost.
+ * Before changing anything: find LUNs and mappings apply removes, relinks
+ * or renumbers that hold registrations of an initiator the configuration
+ * still lists for that target, or where that can't be ruled out. Initiators
+ * and target records deleted from the configuration lose theirs without a
+ * check. Nothing locks out a PERSISTENT RESERVE OUT while apply runs, so
+ * one made after this check can still be lost. Problems go to errbuf
+ * ("; "-separated, *bad set), or to stderr as warnings with fab_force.
  */
-static int check_pr(const struct fabric_ops *ops, const struct fab_conf *conf,
-		    const struct owned *o, char *errbuf, size_t errlen)
+static void check_pr(const struct run *r, char *errbuf, size_t errlen,
+		     int *bad, FILE *events)
 {
-	const struct fab_target *keep = NULL;
+	const struct fabric_ops	*ops = r->ops;
+	const struct fab_tpg_plan *keep = NULL;
 	char			 tpg[PATHLEN];
-	int			 i, err, bad = 0;
+	int			 i, err;
 
-	errbuf[0] = '\0';
-	for (i = 0; i < o->n; i++) {
-		if (conf_has_wwn(conf, o->wwn[i]))
+	for (i = 0; i < r->o.n; i++) {
+		if (run_has_wwn(r, r->o.wwn[i]))
 			continue;
-		if (mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, ops->name, o->wwn[i]))
+		if (mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, ops->name,
+			   r->o.wwn[i]))
 			err = errno;
 		else
-			keep = match_target(conf, tpg, &err);
+			keep = match_plan(r, tpg, &err);
 		if (err)
-			pr_fail(errbuf, errlen, &bad,
+			pr_fail(errbuf, errlen, bad,
 				"%s: cannot tell which target it was: %s",
-				o->wwn[i], strerror(err));
+				r->o.wwn[i], strerror(err));
 		else
-			check_tpg(ops, o->wwn[i], NULL, keep, errbuf, errlen,
-				  &bad);
+			check_tpg(ops, r->o.wwn[i], NULL, keep, errbuf, errlen,
+				  bad, events);
 	}
-	for (i = 0; i < conf->n_targets; i++)
-		check_tpg(ops, conf->targets[i].wwn, &conf->targets[i],
-			  &conf->targets[i], errbuf, errlen, &bad);
-	if (!bad)
-		return 0;
-	pr_fail(errbuf, errlen, &bad,
-		"a handler restart does not bring them back; nothing was changed. Have the initiators release and unregister, or run mhvtl-fabrics -f apply");
-	return -1;
+	for (i = 0; i < r->n; i++)
+		check_tpg(ops, r->plan[i]->wwn_dir, r->plan[i], r->plan[i],
+			  errbuf, errlen, bad, events);
 }
+
+#define PR_REFUSED "a handler restart does not bring them back; nothing was changed. Have the initiators release and unregister, or run mhvtl-fabrics -f apply"
 
 /* ---- apply ---- */
 
@@ -973,15 +1176,16 @@ static int check_pr(const struct fabric_ops *ops, const struct fab_conf *conf,
  * ports[0..n), so a reload that moves a portal keeps the old port filtered
  * until apply has removed it. Fails rather than leave a live port out.
  */
-static int live_ports(const struct fabric_ops *ops, const struct fab_conf *conf,
-		      const struct owned *o, int *ports, int n,
+static int live_ports(const struct run *r, int *ports, int n,
 		      char *errbuf, size_t errlen)
 {
-	int i, k;
+	const struct fabric_ops	*ops = r->ops;
+	const struct owned	*o = &r->o;
+	int			 i, k;
 
-	for (i = 0; i < o->n + conf->n_targets; i++) {
+	for (i = 0; i < o->n + r->n; i++) {
 		const char	*wwn = i < o->n ? o->wwn[i] :
-					   conf->targets[i - o->n].wwn;
+					   r->plan[i - o->n]->wwn_dir;
 		char		 p[PATHLEN];
 		DIR		*d;
 		struct dirent	*e;
@@ -1024,33 +1228,6 @@ static int live_ports(const struct fabric_ops *ops, const struct fab_conf *conf,
 	return n;
 }
 
-/* Whether dir holds a symlink whose target's last component is want_base */
-static int links_to_base(const char *dir, const char *want_base)
-{
-	DIR		*d = opendir(dir);
-	struct dirent	*e;
-	int		 found = 0;
-
-	if (!d)
-		return 0;
-	while (!found && (e = readdir(d))) {
-		char		 p[PATHLEN], l[PATHLEN];
-		const char	*base;
-		ssize_t		 n;
-
-		if (mkpath(p, "%s/%s", dir, e->d_name))
-			continue;
-		n = readlink(p, l, sizeof(l) - 1);
-		if (n < 0)
-			continue;
-		l[n] = '\0';
-		base = strrchr(l, '/');
-		base = base ? base + 1 : l;
-		found = !strcmp(base, want_base);
-	}
-	closedir(d);
-	return found;
-}
 
 /*
  * Remove from every ACL of tpg the mapped LUNs that link to TPG LUN <lun>.
@@ -1124,20 +1301,28 @@ static int current_demo_mode(const char *tpg)
 	return !strcmp(v, "1");
 }
 
-static int apply_target(const struct fabric_ops *ops, const struct fab_target *t,
-			const struct fab_conf *conf, struct owned *o,
-			char *errbuf, size_t errlen)
+/*
+ * Reconcile the TPG of plan pl: create what is missing, then remove the
+ * ACLs, mapped LUNs and TPG LUNs the plan doesn't list
+ */
+static int apply_tpg_plan(struct run *r, const struct fab_tpg_plan *pl,
+			  const struct fab_conf *conf, int fw,
+			  char *errbuf, size_t errlen)
 {
-	char		 tpg[PATHLEN], p[PATHLEN], q[PATHLEN];
-	DIR		*d;
-	struct dirent	*e;
-	int		 i, j, existed;
+	const struct fabric_ops	*ops = r->ops;
+	const struct fab_target	*t = pl->target;	/* iSCSI only */
+	const char		*wwn = pl->wwn_dir;
+	struct owned		*o = &r->o;
+	char			 tpg[PATHLEN], p[PATHLEN], q[PATHLEN];
+	DIR			*d;
+	struct dirent		*e;
+	int			 i, j, existed;
 
-	if (mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, ops->name, t->wwn) ||
-	    mkpath(p, "%s/%s/%s", cfs_root, ops->name, t->wwn) ||
+	if (mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, ops->name, wwn) ||
+	    mkpath(p, "%s/%s/%s", cfs_root, ops->name, wwn) ||
 	    ((existed = is_dir(p)), cfs_mkdir(p))) {
 		set_err(errbuf, errlen, "%s: cannot create target: %s",
-			t->wwn, strerror(errno));
+			wwn, strerror(errno));
 		return -1;
 	}
 	/*
@@ -1146,15 +1331,14 @@ static int apply_target(const struct fabric_ops *ops, const struct fab_target *t
 	 * already is only when the state file lists it or the fabric's
 	 * names are this tool's (ops->own_existing, recorded before).
 	 */
-	if (!existed && is_dir(p) && !ops->own_existing &&
-	    !is_owned(o, t->wwn)) {
+	if (!existed && is_dir(p) && !ops->own_existing && !is_owned(o, wwn)) {
 		if (o->n == STATE_MAX) {
 			set_err(errbuf, errlen, "%s: more than %d targets to record in %s",
-				t->wwn, STATE_MAX, fab_state_path);
+				wwn, STATE_MAX, fab_state_path);
 			return -1;
 		}
-		strcpy(o->wwn[o->n++], t->wwn);
-		if (state_write(ops, conf, o, conf->n_networks != 0)) {
+		strcpy(o->wwn[o->n++], wwn);
+		if (state_write(r, o, fw)) {
 			set_err(errbuf, errlen, "cannot write %s: %s",
 				fab_state_path, strerror(errno));
 			return -1;
@@ -1162,7 +1346,7 @@ static int apply_target(const struct fabric_ops *ops, const struct fab_target *t
 	}
 	if (cfs_mkdir(tpg)) {
 		set_err(errbuf, errlen, "%s: cannot create target: %s",
-			t->wwn, strerror(errno));
+			wwn, strerror(errno));
 		return -1;
 	}
 
@@ -1174,20 +1358,20 @@ static int apply_target(const struct fabric_ops *ops, const struct fab_target *t
 	 * The proper fix would be clearing the target's dynamic ACLs in the kernel
 	 * when attrib/generate_node_acls transitions from 1 to 0.
 	 */
-	if (current_demo_mode(tpg) == 1 && t->demo_mode == 0) {
+	if (t && current_demo_mode(tpg) == 1 && t->demo_mode == 0) {
 		set_err(errbuf, errlen, "%s: cannot set TPG attributes: %s",
-			t->wwn, "Disabling a previously enabled demo mode requires recreation of the target");
+			wwn, "Disabling a previously enabled demo mode requires recreation of the target");
 		return -1;
 	}
 
-	if (ops->apply_tpg && ops->apply_tpg(tpg, t)) {
+	if (ops->apply_tpg && ops->apply_tpg(tpg, pl)) {
 		set_err(errbuf, errlen, "%s: cannot set TPG attributes: %s",
-			t->wwn, strerror(errno));
+			wwn, strerror(errno));
 		return -1;
 	}
 
-	for (i = 0; i < t->n_luns; i++) {
-		const struct fab_lun *l = &t->luns[i];
+	for (i = 0; i < pl->n_luns; i++) {
+		const struct fab_lun *l = &pl->luns[i];
 
 		/*
 		 * A LUN moving to another backstore (drive Slot values changed
@@ -1204,75 +1388,73 @@ static int apply_target(const struct fabric_ops *ops, const struct fab_target *t
 		    mkpath(q, "%s/core/user_0/%s", cfs_root, l->backstore) ||
 		    ensure_link(p, l->backstore, q, l->backstore)) {
 			set_err(errbuf, errlen, "%s: cannot map LUN %u to %s: %s",
-				t->wwn, l->lun, l->backstore, strerror(errno));
+				wwn, l->lun, l->backstore, strerror(errno));
 			return -1;
 		}
 	}
 
-	for (i = 0; i < t->n_initiators; i++) {
+	for (i = 0; i < pl->n_acls; i++) {
+		const struct fab_acl_plan *a = &pl->acls[i];
 		char acl[PATHLEN];
 
-		if (mkpath(acl, "%s/acls/%s", tpg, t->initiators[i]) ||
-		    cfs_mkdir(acl)) {
+		if (mkpath(acl, "%s/acls/%s", tpg, a->name) || cfs_mkdir(acl)) {
 			set_err(errbuf, errlen, "%s: cannot add ACL %s: %s",
-				t->wwn, t->initiators[i], strerror(errno));
+				wwn, a->name, strerror(errno));
 			return -1;
 		}
-		for (j = 0; j < t->n_luns; j++) {
-			unsigned lun = t->luns[j].lun;
+		for (j = 0; j < a->n_maps; j++) {
+			const struct fab_mapping *m = &a->maps[j];
 			char name[32];
 
-			snprintf(name, sizeof(name), "lun_%u", lun);
-			if (mkpath(p, "%s/lun_%u", acl, lun) || cfs_mkdir(p) ||
-			    mkpath(q, "%s/lun/lun_%u", tpg, lun) ||
+			snprintf(name, sizeof(name), "lun_%u", m->tpg_lun);
+			if (mkpath(p, "%s/lun_%u", acl, m->mapped_lun) ||
+			    cfs_mkdir(p) ||
+			    mkpath(q, "%s/lun/lun_%u", tpg, m->tpg_lun) ||
 			    ensure_link(p, "lun", q, name)) {
 				set_err(errbuf, errlen,
 					"%s: cannot map LUN %u for %s: %s",
-					t->wwn, lun, t->initiators[i],
+					wwn, m->mapped_lun, a->name,
 					strerror(errno));
 				return -1;
 			}
 		}
-		prune_luns(acl, t);
-		if (ops->apply_acl &&
-		    ops->apply_acl(acl, fab_initiator_auth(t, i))) {
+		prune_luns(acl, acl_has_lun, a);
+		if (ops->apply_acl && ops->apply_acl(acl, a)) {
 			set_err(errbuf, errlen,
 				"%s: cannot configure the ACL of %s: %s",
-				t->wwn, t->initiators[i], strerror(errno));
+				wwn, a->name, strerror(errno));
 			return -1;
 		}
 	}
-	if (t->demo_mode) {
+	if (t && t->demo_mode) {
 		if (iscsi_apply_demomode(tpg, t)) {
 			set_err(errbuf, errlen,
 				"%s: cannot configure demo mode: %s",
-				t->wwn, strerror(errno));
+				wwn, strerror(errno));
 			return -1;
 		}
 	}
 
-	/* ACLs the configuration no longer lists */
+	/* ACLs the plan no longer lists */
 	if (!mkpath(p, "%s/acls", tpg) && (d = opendir(p))) {
 		while ((e = readdir(d))) {
 			char acl[PATHLEN];
-			int keep = 0;
 
 			if (e->d_name[0] == '.')
 				continue;
-			for (i = 0; i < t->n_initiators; i++)
-				keep |= !strcmp(e->d_name, t->initiators[i]);
-			if (!keep && !mkpath(acl, "%s/acls/%s", tpg, e->d_name) &&
+			if (!find_acl(pl, e->d_name) &&
+			    !mkpath(acl, "%s/acls/%s", tpg, e->d_name) &&
 			    is_dir(acl))
 				remove_acl(acl);
 		}
 		closedir(d);
 	}
 	if (!mkpath(p, "%s/lun", tpg))
-		prune_luns(p, t);
+		prune_luns(p, plan_has_lun, pl);
 
 	if (ops->apply_endpoints && ops->apply_endpoints(tpg, conf)) {
 		set_err(errbuf, errlen, "%s: cannot add portal: %s",
-			t->wwn, strerror(errno));
+			wwn, strerror(errno));
 		return -1;
 	}
 
@@ -1281,7 +1463,7 @@ static int apply_target(const struct fabric_ops *ops, const struct fab_target *t
 	    ((cfs_read(p, q, sizeof(q)) || strcmp(q, "1")) &&
 	     cfs_write(p, "1"))) {
 		set_err(errbuf, errlen, "%s: cannot enable: %s",
-			t->wwn, strerror(errno));
+			wwn, strerror(errno));
 		return -1;
 	}
 	return 0;
@@ -1300,34 +1482,49 @@ static void state_dir(char *dir)
 		strcpy(dir, ".");
 }
 
-int fab_apply(const struct fabric_ops *ops, const struct fab_conf *conf,
-	      char *errbuf, size_t errlen)
+/*
+ * Apply the plans of one fabric: remove the owned targets no plan names,
+ * record ownership, load or drop the nftables filter (iSCSI), reconcile
+ * each TPG
+ */
+static int apply_run(struct run *r, const struct fab_conf *conf,
+		     char *errbuf, size_t errlen)
 {
-	struct owned	o;
-	char		p[PATHLEN], dir[PATHLEN];
-	int		ports[FAB_MAX_PORTS], left[FAB_MAX_PORTS];
-	int		n_new = 0, n_all = 0, i, r;
+	const struct fabric_ops	*ops = r->ops;
+	struct owned		*o = &r->o;
+	char			 p[PATHLEN], dir[PATHLEN];
+	int			 ports[FAB_MAX_PORTS], left[FAB_MAX_PORTS];
+	/* Allowed network filters iSCSI portals only */
+	int			 nets = ops == &fabric_iscsi ? conf->n_networks : 0;
+	int			 n_new = 0, n_all = 0, i, rc;
 
-	if (wait_backstores(conf, errbuf, errlen))
-		return -1;
-	state_read(ops, &o);
-	if (check_pr(ops, conf, &o, errbuf, errlen))
-		return -2;
+	/* Re-read: an earlier run may have rewritten the state file */
+	state_read(ops, o);
+	/*
+	 * Nothing planned or owned: don't create the fabric directory, which
+	 * loads the fabric module. iSCSI keeps doing so unless the
+	 * configuration is FC only.
+	 */
+	if (!r->n && !o->n && !o->fw &&
+	    (ops != &fabric_iscsi || (conf->fc && !conf->iscsi)))
+		return 0;
 
-	if (mkpath(p, "%s/%s", cfs_root, ops->name) || cfs_mkdir(p)) {
-		set_err(errbuf, errlen, "cannot create %s (is the %s fabric module available?): %s",
-			p, ops->name, strerror(errno));
-		return -1;
+	if (r->n || ops == &fabric_iscsi) {
+		if (mkpath(p, "%s/%s", cfs_root, ops->name) || cfs_mkdir(p)) {
+			set_err(errbuf, errlen, "cannot create %s (is the %s fabric module available?): %s",
+				p, ops->name, strerror(errno));
+			return -1;
+		}
 	}
 
 	/* Targets created by an earlier apply whose record is gone */
-	for (i = 0; i < o.n; i++)
-		if (!conf_has_wwn(conf, o.wwn[i]))
-			remove_target(ops, o.wwn[i]);
+	for (i = 0; i < o->n; i++)
+		if (!run_has_wwn(r, o->wwn[i]))
+			remove_target(ops, o->wwn[i]);
 
 	/* Record ownership before creating anything, so remove finds a target
 	 * even when apply fails half way, and the table before it is loaded */
-	if (state_write(ops, conf, &o, conf->n_networks || o.fw)) {
+	if (state_write(r, o, nets || o->fw)) {
 		set_err(errbuf, errlen, "cannot write %s: %s", fab_state_path,
 			strerror(errno));
 		return -1;
@@ -1340,48 +1537,267 @@ int fab_apply(const struct fabric_ops *ops, const struct fab_conf *conf,
 	 * earlier apply loaded.
 	 */
 	state_dir(dir);
-	if (conf->n_networks) {
+	if (nets) {
 		n_new = fab_ports(conf, ports, FAB_MAX_PORTS);
 		memcpy(left, ports, sizeof(left));
-		n_all = live_ports(ops, conf, &o, ports, n_new, errbuf, errlen);
+		n_all = live_ports(r, ports, n_new, errbuf, errlen);
 		if (n_all < 0)
 			return -1;
-		r = fab_firewall_load(dir, conf, ports, n_all, errbuf, errlen);
+		rc = fab_firewall_load(dir, conf, ports, n_all, errbuf, errlen);
 		/* Without nft nothing was loaded: don't record a table that
 		 * never was, or remove would need nft forever */
-		if (r == -2 && !o.fw && state_write(ops, conf, &o, 0)) {
+		if (rc == -2 && !o->fw && state_write(r, o, 0)) {
 			size_t len = strlen(errbuf);
 
 			snprintf(errbuf + len, errlen - len,
 				 "; cannot clear the table record in %s, so remove will need nft",
 				 fab_state_path);
 		}
-		if (r)
+		if (rc)
 			return -1;
-	} else if (o.fw) {
+	} else if (o->fw) {
 		if (fab_firewall_remove(errbuf, errlen))
 			return -1;
-		if (state_write(ops, conf, &o, 0)) {
+		if (state_write(r, o, 0)) {
 			set_err(errbuf, errlen, "cannot write %s: %s",
 				fab_state_path, strerror(errno));
 			return -1;
 		}
 	}
 
-	for (i = 0; i < conf->n_targets; i++)
-		if (apply_target(ops, &conf->targets[i], conf, &o, errbuf,
-				 errlen))
+	for (i = 0; i < r->n; i++)
+		if (apply_tpg_plan(r, r->plan[i], conf, nets != 0, errbuf,
+				   errlen))
 			return -1;
 
 	/* Narrow the filter to the ports still in use */
-	if (conf->n_networks) {
-		int n_left = live_ports(ops, conf, &o, left, n_new, errbuf, errlen);
+	if (nets) {
+		int n_left = live_ports(r, left, n_new, errbuf, errlen);
 
 		if (n_left < 0 || (n_left != n_all &&
 		    fab_firewall_load(dir, conf, left, n_left, errbuf, errlen)))
 			return -1;
 	}
 	return 0;
+}
+
+/*
+ * Wait for every backstore, check persistent reservations across all
+ * fabrics before changing anything, then apply each fabric in turn
+ */
+static int apply_runs(struct run *runs, int n_runs, const struct fab_tpgs *tpgs,
+		      const struct fab_conf *conf, char *errbuf, size_t errlen)
+{
+	int i, bad = 0;
+
+	if (wait_backstores(tpgs, errbuf, errlen))
+		return -1;
+	errbuf[0] = '\0';
+	for (i = 0; i < n_runs; i++) {
+		state_read(runs[i].ops, &runs[i].o);
+		check_pr(&runs[i], errbuf, errlen, &bad, NULL);
+	}
+	if (bad) {
+		pr_fail(errbuf, errlen, &bad, PR_REFUSED);
+		return -2;
+	}
+	for (i = 0; i < n_runs; i++)
+		if (apply_run(&runs[i], conf, errbuf, errlen))
+			return -1;
+	return 0;
+}
+
+int fab_apply(const struct fabric_ops *ops, const struct fab_conf *conf,
+	      char *errbuf, size_t errlen)
+{
+	struct fab_tpgs	 tpgs, mine;
+	struct run	*r;
+	int		 ret = -1;
+
+	r = calloc(1, sizeof(*r));
+	if (!r) {
+		set_err(errbuf, errlen, "out of memory");
+		return -1;
+	}
+	if (fab_compile_tpgs(conf, &tpgs, errbuf, errlen))
+		goto out;
+	/* The iSCSI target records, which come first, through ops */
+	r->ops = ops;
+	r->plan = tpgs.plan;
+	while (r->n < tpgs.n && tpgs.plan[r->n]->kind == FAB_KIND_ISCSI)
+		tpgs.plan[r->n++]->ops = ops;
+	mine.n = r->n;
+	mine.plan = r->plan;
+	ret = apply_runs(r, 1, &mine, conf, errbuf, errlen);
+out:
+	fab_free_tpgs(&tpgs);
+	free(r);
+	return ret;
+}
+
+/*
+ * The FC fabric exporting port wwn: the one whose driver is bound to the
+ * PCI function of the fc_host with that port_name ("0x" and 16 hex digits)
+ */
+static const struct fabric_ops *fc_port_ops(const char *wwn, char *errbuf,
+					    size_t errlen)
+{
+	char		 p[PATHLEN], l[PATHLEN], v[64], name[FAB_WWN_MAX];
+	const char	*drv = NULL;
+	DIR		*d;
+	struct dirent	*e;
+	int		 i;
+
+	if (mkpath(p, "%s/class/fc_host", sysfs_root) || !(d = opendir(p))) {
+		set_err(errbuf, errlen, "FC port %s: no FC ports (%s): %s",
+			wwn, p, strerror(errno));
+		return NULL;
+	}
+	while (!drv && (e = readdir(d))) {
+		const char	*h = v;
+		ssize_t		 n;
+		size_t		 k = 0;
+
+		if (e->d_name[0] == '.' ||
+		    mkpath(p, "%s/class/fc_host/%s/port_name", sysfs_root,
+			   e->d_name) || cfs_read(p, v, sizeof(v)))
+			continue;
+		if (!strncasecmp(h, "0x", 2))
+			h += 2;
+		if (strlen(h) != 16)
+			continue;
+		for (i = 0; i < 16; i++) {
+			name[k++] = (char)tolower((unsigned char)h[i]);
+			if (i % 2 && i < 15)
+				name[k++] = ':';
+		}
+		name[k] = '\0';
+		if (strcmp(name, wwn))
+			continue;
+		/* hostN/device is the SCSI host; its parent the PCI function */
+		if (mkpath(p, "%s/class/fc_host/%s/device/../driver", sysfs_root,
+			   e->d_name) ||
+		    (n = readlink(p, l, sizeof(l) - 1)) < 0) {
+			set_err(errbuf, errlen,
+				"FC port %s (%s): no driver bound: %s", wwn,
+				e->d_name, strerror(errno));
+			closedir(d);
+			return NULL;
+		}
+		l[n] = '\0';
+		drv = strrchr(l, '/') ? strrchr(l, '/') + 1 : l;
+		for (i = 0; fab_fc_fabrics[i]; i++)
+			if (fab_fc_fabrics[i]->driver &&
+			    !strcmp(fab_fc_fabrics[i]->driver, drv)) {
+				closedir(d);
+				return fab_fc_fabrics[i];
+			}
+		set_err(errbuf, errlen,
+			"FC port %s (%s): driver %s is not one mhvtl-fabrics exports",
+			wwn, e->d_name, drv);
+		closedir(d);
+		return NULL;
+	}
+	closedir(d);
+	set_err(errbuf, errlen, "FC port %s: no FC host has this port name",
+		wwn);
+	return NULL;
+}
+
+/*
+ * One run per fabric: iSCSI first, then each FC fabric, every FC plan
+ * resolved to the fabric of its port. Fails when a port can't be resolved.
+ */
+static struct run *make_runs(struct fab_tpgs *tpgs, int *n_runs,
+			     char *errbuf, size_t errlen)
+{
+	struct run	*runs;
+	int		 n = 1, i, k;
+
+	while (fab_fc_fabrics[n - 1])
+		n++;
+	runs = calloc(n, sizeof(*runs));
+	if (!runs) {
+		set_err(errbuf, errlen, "out of memory");
+		return NULL;
+	}
+	runs[0].ops = &fabric_iscsi;
+	for (k = 1; k < n; k++)
+		runs[k].ops = fab_fc_fabrics[k - 1];
+	for (k = 0; k < n; k++) {
+		runs[k].plan = calloc(tpgs->n ? tpgs->n : 1,
+				      sizeof(*runs[k].plan));
+		if (!runs[k].plan) {
+			set_err(errbuf, errlen, "out of memory");
+			goto fail;
+		}
+	}
+	for (i = 0; i < tpgs->n; i++) {
+		struct fab_tpg_plan *pl = tpgs->plan[i];
+
+		if (pl->kind == FAB_KIND_ISCSI)
+			pl->ops = &fabric_iscsi;
+		else if (!(pl->ops = fc_port_ops(pl->wwn_dir, errbuf, errlen)))
+			goto fail;
+		for (k = 0; runs[k].ops != pl->ops; k++)
+			;
+		runs[k].plan[runs[k].n++] = pl;
+	}
+	*n_runs = n;
+	return runs;
+fail:
+	for (k = 0; k < n; k++)
+		free(runs[k].plan);
+	free(runs);
+	return NULL;
+}
+
+static void free_runs(struct run *runs, int n_runs)
+{
+	int k;
+
+	for (k = 0; k < n_runs; k++)
+		free(runs[k].plan);
+	free(runs);
+}
+
+int fab_apply_all(const struct fab_conf *conf, char *errbuf, size_t errlen)
+{
+	struct fab_tpgs	 tpgs;
+	struct run	*runs = NULL;
+	int		 n_runs = 0, ret = -1;
+
+	if (!fab_compile_tpgs(conf, &tpgs, errbuf, errlen) &&
+	    (runs = make_runs(&tpgs, &n_runs, errbuf, errlen))) {
+		/* An FC-only configuration doesn't touch iSCSI unless an
+		 * earlier apply left something there (apply_run checks) */
+		ret = apply_runs(runs, n_runs, &tpgs, conf, errbuf, errlen);
+		free_runs(runs, n_runs);
+	}
+	fab_free_tpgs(&tpgs);
+	return ret;
+}
+
+int fab_remove_all(const struct fab_conf *conf, char *errbuf, size_t errlen)
+{
+	char	err[512];
+	int	i, ret = 0;
+
+	errbuf[0] = '\0';
+	/* FC fabrics own only what their state lines list */
+	for (i = 0; fab_fc_fabrics[i]; i++)
+		if (fab_remove(fab_fc_fabrics[i], conf, err, sizeof(err))) {
+			set_err(errbuf, errlen, "%s: %s", fab_fc_fabrics[i]->name,
+				err);
+			ret = -1;
+		}
+	if (fab_remove(&fabric_iscsi, conf, err, sizeof(err))) {
+		size_t n = strlen(errbuf);
+
+		snprintf(errbuf + n, errlen - n, "%s%s", n ? "; " : "", err);
+		ret = -1;
+	}
+	return ret;
 }
 
 /* ---- status ---- */
@@ -1512,6 +1928,120 @@ void fab_status(FILE *out, const struct fabric_ops *ops,
 	fputs("}\n", out);
 }
 
+/* One FC port plan as a JSON object; ops NULL: its fabric is unknown */
+static void status_port(FILE *out, const struct fabric_ops *ops,
+			const struct fab_tpg_plan *pl)
+{
+	char	tpg[PATHLEN] = "", p[PATHLEN], v[16];
+	int	i, j, present = 0, enabled = 0;
+
+	if (ops && !mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, ops->name,
+			   pl->wwn_dir))
+		present = is_dir(tpg);
+	if (present && !mkpath(p, "%s/enable", tpg) && !cfs_read(p, v, sizeof(v)))
+		enabled = !strcmp(v, "1");
+
+	fputs("{\"port\":", out);
+	json_str(out, pl->wwn_dir);
+	fputs(",\"fabric\":", out);
+	if (ops)
+		json_str(out, ops->name);
+	else
+		fputs("null", out);
+	fprintf(out, ",\"present\":%s,\"enabled\":%s,\"luns\":[",
+		json_bool(present), json_bool(enabled));
+	for (i = 0; i < pl->n_luns; i++) {
+		const struct fab_lun *l = &pl->luns[i];
+		char link[PATHLEN];
+		struct stat st;
+
+		fprintf(out, "%s{\"lun\":%u,\"backstore\":", i ? "," : "", l->lun);
+		json_str(out, l->backstore);
+		fprintf(out, ",\"backstore_ready\":%s,\"mapped\":%s}",
+			json_bool(backstore_ready(l->backstore)),
+			json_bool(present &&
+				  !mkpath(link, "%s/lun/lun_%u/%s", tpg, l->lun,
+					  l->backstore) &&
+				  !lstat(link, &st) && S_ISLNK(st.st_mode)));
+	}
+	fputs("],\"initiators\":[", out);
+	for (i = 0; i < pl->n_acls; i++) {
+		const struct fab_acl_plan *a = &pl->acls[i];
+		char acl[PATHLEN];
+		int acl_present = present &&
+				  !mkpath(acl, "%s/acls/%s", tpg, a->name) &&
+				  is_dir(acl);
+
+		fprintf(out, "%s{\"name\":", i ? "," : "");
+		json_str(out, a->name);
+		fprintf(out, ",\"present\":%s,\"logged_in\":%s,\"luns\":[",
+			json_bool(acl_present),
+			json_bool(acl_present && acl_logged_in(acl)));
+		for (j = 0; j < a->n_maps; j++)
+			fprintf(out, "%s{\"lun\":%u,\"tpg_lun\":%u}",
+				j ? "," : "", a->maps[j].mapped_lun,
+				a->maps[j].tpg_lun);
+		fputs("]}", out);
+	}
+	fputs("]}", out);
+}
+
+void fab_status_all(FILE *out, const struct fab_conf *conf)
+{
+	struct fab_tpgs	 tpgs;
+	struct owned	*o;
+	char		 err[512];
+	int		 i, k, n = 0;
+
+	/* iSCSI as ever; an FC-only configuration has no iSCSI line */
+	if (conf->iscsi || !conf->fc)
+		fab_status(out, &fabric_iscsi, conf);
+	if (!conf->fc)
+		return;
+	o = malloc(sizeof(*o));
+	if (!o || fab_compile_tpgs(conf, &tpgs, err, sizeof(err))) {
+		fprintf(out, "{\"fabric\":\"fc\",\"error\":");
+		json_str(out, o ? err : "out of memory");
+		fputs("}\n", out);
+		if (o)
+			fab_free_tpgs(&tpgs);
+		free(o);
+		return;
+	}
+	fputs("{\"fabric\":\"fc\",\"ports\":[", out);
+	for (i = 0; i < tpgs.n; i++) {
+		if (tpgs.plan[i]->kind != FAB_KIND_FC)
+			continue;
+		fputs(n++ ? "," : "", out);
+		status_port(out, fc_port_ops(tpgs.plan[i]->wwn_dir, err,
+					     sizeof(err)), tpgs.plan[i]);
+	}
+	/* Owned ports no longer configured: the next apply removes them */
+	fputs("],\"stale\":[", out);
+	n = 0;
+	for (k = 0; fab_fc_fabrics[k]; k++) {
+		state_read(fab_fc_fabrics[k], o);
+		for (i = 0; i < o->n; i++) {
+			int j, planned = 0;
+
+			for (j = 0; j < tpgs.n; j++)
+				planned |= tpgs.plan[j]->kind == FAB_KIND_FC &&
+					   !strcmp(tpgs.plan[j]->wwn_dir,
+						   o->wwn[i]);
+			if (planned)
+				continue;
+			fprintf(out, "%s{\"fabric\":", n++ ? "," : "");
+			json_str(out, fab_fc_fabrics[k]->name);
+			fputs(",\"port\":", out);
+			json_str(out, o->wwn[i]);
+			fputc('}', out);
+		}
+	}
+	fputs("]}\n", out);
+	fab_free_tpgs(&tpgs);
+	free(o);
+}
+
 /* ---- iSCSI ---- */
 
 static int portal_name(const struct fab_portal *pt, char *buf, size_t len)
@@ -1554,8 +2084,9 @@ static int iscsi_apply_endpoints(const char *tpg, const struct fab_conf *conf)
 	return 0;
 }
 
-static int iscsi_apply_tpg(const char *tpg, const struct fab_target *t)
+static int iscsi_apply_tpg(const char *tpg, const struct fab_tpg_plan *plan)
 {
+	const struct fab_target *t = plan->target;
 	const struct {
 		const char *attr, *val;
 	} attrs[] = {
@@ -1611,8 +2142,9 @@ static int iscsi_apply_tpg(const char *tpg, const struct fab_target *t)
 	return 0;
 }
 
-static int iscsi_apply_acl(const char *acl, const struct fab_auth *a)
+static int iscsi_apply_acl(const char *acl, const struct fab_acl_plan *acl_plan)
 {
+	const struct fab_auth *a = acl_plan->auth;
 	const struct {
 		const char *attr, *val;
 	} attrs[] = {

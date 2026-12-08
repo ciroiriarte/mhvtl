@@ -267,6 +267,9 @@ int main(int argc, char *argv[])
 		env = getenv("MHVTL_NFT");
 		if (env)
 			snprintf(fab_nft_path, sizeof(fab_nft_path), "%s", env);
+		env = getenv("MHVTL_SYSFS");
+		if (env)
+			snprintf(sysfs_root, sizeof(sysfs_root), "%s", env);
 	}
 
 	conf = calloc(1, sizeof(*conf));
@@ -287,7 +290,7 @@ int main(int argc, char *argv[])
 		} else if (load(conf_path, dev_path, conf, 0) ||
 			   (lock = lock_state()) < 0) {
 			ret = 1;
-		} else if ((n = fab_apply(&fabric_iscsi, conf, err, sizeof(err)))) {
+		} else if ((n = fab_apply_all(conf, err, sizeof(err)))) {
 			fprintf(stderr, "apply failed: %s\n", err);
 			/* mhvtl-fabrics.service then keeps the targets */
 			ret = n == -2 ? 3 : 1;
@@ -299,7 +302,7 @@ int main(int argc, char *argv[])
 			memset(conf, 0, sizeof(*conf));
 		if ((lock = lock_state()) < 0) {
 			ret = 1;
-		} else if (fab_remove(&fabric_iscsi, conf, err, sizeof(err))) {
+		} else if (fab_remove_all(conf, err, sizeof(err))) {
 			fprintf(stderr, "remove failed: %s\n", err);
 			ret = 1;
 		}
@@ -307,7 +310,7 @@ int main(int argc, char *argv[])
 		if (load(conf_path, dev_path, conf, 1))
 			ret = 1;
 		else
-			fab_status(stdout, &fabric_iscsi, conf);
+			fab_status_all(stdout, conf);
 	} else {
 		usage(argv[0]);
 		ret = 1;
