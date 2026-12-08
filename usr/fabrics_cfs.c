@@ -1024,24 +1024,69 @@ static int live_ports(const struct fabric_ops *ops, const struct fab_conf *conf,
 	return n;
 }
 
-/* Remove mapped LUN <lun> from every ACL of tpg */
+/* Whether dir holds a symlink whose target's last component is want_base */
+static int links_to_base(const char *dir, const char *want_base)
+{
+	DIR		*d = opendir(dir);
+	struct dirent	*e;
+	int		 found = 0;
+
+	if (!d)
+		return 0;
+	while (!found && (e = readdir(d))) {
+		char		 p[PATHLEN], l[PATHLEN];
+		const char	*base;
+		ssize_t		 n;
+
+		if (mkpath(p, "%s/%s", dir, e->d_name))
+			continue;
+		n = readlink(p, l, sizeof(l) - 1);
+		if (n < 0)
+			continue;
+		l[n] = '\0';
+		base = strrchr(l, '/');
+		base = base ? base + 1 : l;
+		found = !strcmp(base, want_base);
+	}
+	closedir(d);
+	return found;
+}
+
+/*
+ * Remove from every ACL of tpg the mapped LUNs that link to TPG LUN <lun>.
+ * They are found by their link, not their name: a mapped LUN's number need
+ * not be its TPG LUN's.
+ */
 static void drop_mapped_lun(const char *tpg, unsigned lun)
 {
-	char		 p[PATHLEN];
+	char		 p[PATHLEN], want[32];
 	DIR		*d;
 	struct dirent	*e;
 
+	snprintf(want, sizeof(want), "lun_%u", lun);
 	if (mkpath(p, "%s/acls", tpg) || !(d = opendir(p)))
 		return;
 	while ((e = readdir(d))) {
-		char m[PATHLEN];
+		char		 acl[PATHLEN];
+		DIR		*a;
+		struct dirent	*m;
+		unsigned	 n;
 
 		if (e->d_name[0] == '.' ||
-		    mkpath(m, "%s/acls/%s/lun_%u", tpg, e->d_name, lun) ||
-		    !is_dir(m))
+		    mkpath(acl, "%s/acls/%s", tpg, e->d_name) ||
+		    !(a = opendir(acl)))
 			continue;
-		unlink_links(m);
-		cfs_rmdir(m);
+		while ((m = readdir(a))) {
+			char ml[PATHLEN];
+
+			if (parse_lun_dir(m->d_name, &n) ||
+			    mkpath(ml, "%s/%s", acl, m->d_name) ||
+			    !links_to_base(ml, want))
+				continue;
+			unlink_links(ml);
+			cfs_rmdir(ml);
+		}
+		closedir(a);
 	}
 	closedir(d);
 }

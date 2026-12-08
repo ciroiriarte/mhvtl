@@ -1186,6 +1186,69 @@ void test_apply_lun_moves_backstore(void)
 	fake_teardown();
 }
 
+/*
+ * A mapped LUN is found by its link, not its number: with lun_1 linking
+ * TPG LUN 11 and lun_11 linking TPG LUN 5, moving LUN 11 to another
+ * backstore drops lun_1, before LUN 11 is relinked, and not lun_11.
+ */
+void test_apply_drops_mapped_lun_by_link(void)
+{
+	char	 tpg[768], p[1024], q[1024], *ops = NULL, *drop, *relink;
+	size_t	 len = 0;
+	FILE	*fp;
+
+	fake_setup();
+	snprintf(p, sizeof(p), "%s/core/user_0/tape13", cfs_root);
+	TEST_ASSERT(mkdir(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/core/user_0/tape13/enable", cfs_root);
+	fp = fopen(p, "w");
+	TEST_ASSERT(fp != NULL);
+	fputs("1\n", fp);
+	fclose(fp);
+
+	TEST_ASSERT(plan(CONF_TWO, &conf, err, sizeof(err)) == 0);
+	conf.targets[0].luns[1].lun = 5;
+	conf.targets[0].luns[2].lun = 11;
+	TEST_ASSERT_(fab_apply(&fabric_iscsi, &conf, err, sizeof(err)) == 0,
+		     "%s", err);
+
+	/* Hand-built in I1's ACL: lun_1 -> lun_11, lun_11 -> lun_5 */
+	snprintf(tpg, sizeof(tpg), "%s/iscsi/%s/tpgt_1", cfs_root, W10);
+	snprintf(p, sizeof(p), "%s/acls/%s/lun_1", tpg, I1);
+	TEST_ASSERT(mkdir(p, 0755) == 0);
+	snprintf(p, sizeof(p), "%s/acls/%s/lun_1/lun", tpg, I1);
+	snprintf(q, sizeof(q), "%s/lun/lun_11", tpg);
+	TEST_ASSERT(symlink(q, p) == 0);
+	snprintf(p, sizeof(p), "%s/acls/%s/lun_11/lun", tpg, I1);
+	snprintf(q, sizeof(q), "%s/lun/lun_5", tpg);
+	TEST_ASSERT(unlink(p) == 0 && symlink(q, p) == 0);
+	touch("iscsi/%s/tpgt_1/acls/%s/lun_11/marker", W10, I1);
+
+	strcpy(conf.targets[0].luns[2].backstore, "tape13");
+	cfs_fake_log = open_memstream(&ops, &len);
+	TEST_CHECK_(fab_apply(&fabric_iscsi, &conf, err, sizeof(err)) == 0,
+		    "%s", err);
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+
+	snprintf(p, sizeof(p), "rmdir iscsi/%s/tpgt_1/acls/%s/lun_1\n", W10, I1);
+	snprintf(q, sizeof(q), "unlink iscsi/%s/tpgt_1/lun/lun_11/tape12\n", W10);
+	drop = strstr(ops, p);
+	relink = strstr(ops, q);
+	TEST_CHECK_(drop && relink && drop < relink,
+		    "lun_1 not dropped before LUN 11 is relinked:\n%s", ops);
+	snprintf(p, sizeof(p), "rmdir iscsi/%s/tpgt_1/acls/%s/lun_11\n", W10, I1);
+	TEST_CHECK_(!strstr(ops, p), "lun_11 dropped:\n%s", ops);
+	TEST_CHECK(exists("iscsi/%s/tpgt_1/acls/%s/lun_11/marker", W10, I1));
+	/* Other ACLs' mapped LUN 11, which links LUN 11, is dropped too */
+	snprintf(p, sizeof(p), "rmdir iscsi/%s/tpgt_1/acls/%s/lun_11\n", W10, I2);
+	TEST_CHECK_(strstr(ops, p) != NULL, "I2 lun_11 kept:\n%s", ops);
+	TEST_CHECK(links_to("iscsi/%s/tpgt_1/lun/lun_11/tape13%s", W10, "", "tape13"));
+	free(ops);
+	TEST_CHECK(fab_remove(&fabric_iscsi, &conf, err, sizeof(err)) == 0);
+	fake_teardown();
+}
+
 /* One line of LIO's pr/res_pr_registered_i_pts */
 #define REG(node) node ",i,0x00023d000001 Key: 0x0000000000000001 PRgen: 0x00000001"
 #define REG_I1	REG("iSCSI Node: " I1)
@@ -1892,6 +1955,7 @@ TEST_LIST = {
 	{ "apply_reconciles", test_apply_reconciles },
 	{ "apply_prunes_lun", test_apply_prunes_lun },
 	{ "apply_lun_moves_backstore", test_apply_lun_moves_backstore },
+	{ "apply_drops_mapped_lun_by_link", test_apply_drops_mapped_lun_by_link },
 	{ "apply_pr_slot_swap", test_apply_pr_slot_swap },
 	{ "apply_pr_move_to_free_lun", test_apply_pr_move_to_free_lun },
 	{ "apply_pr_removed_lun", test_apply_pr_removed_lun },
