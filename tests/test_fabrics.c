@@ -2275,6 +2275,8 @@ void test_apply_fc_port_state(void)
 			   "\",\"configured\":true,\"present\":true,\"logged_in\":false,"
 			   "\"acl_retained\":null,\"fence_stuck\":null,\"mapped_luns\":["
 			   "{\"mapped_lun\":0,\"tpg_lun\":10},{\"mapped_lun\":1,\"tpg_lun\":11},"
+			   "{\"mapped_lun\":2,\"tpg_lun\":12}],\"planned_luns\":["
+			   "{\"mapped_lun\":0,\"tpg_lun\":10},{\"mapped_lun\":1,\"tpg_lun\":11},"
 			   "{\"mapped_lun\":2,\"tpg_lun\":12}]}]}],\"fc_stale\":[],"
 			   "\"warnings\":[]}\n")
 		    != NULL, "status: %s", out);
@@ -3080,8 +3082,15 @@ static void qla_setup(const char *mode, const char *hmode)
 	fab_fc_fabrics[0] = &fabric_qla2xxx;
 	fab_fc_fabrics[1] = NULL;
 	put_file("sys/module/qla2xxx/parameters/qlini_mode", mode);
-	if (hmode)
-		put_file("sys/class/scsi_host/host7/qlini_mode", hmode);
+	if (hmode) {
+		char text[256];
+
+		/* As qlini_mode_show() prints it (VM 159, Linux 7.3.7) */
+		snprintf(text, sizeof(text),
+			 "Supported options: enabled | disabled | dual | exclusive\n"
+			 "Current selection: %s\n", hmode);
+		put_file("sys/class/scsi_host/host7/qlini_mode", text);
+	}
 	put_file("sys/class/fc_host/host7/port_state", "Online\n");
 	put_file("sys/class/fc_host/host7/speed", "16 Gbit\n");
 	put_file("sys/module/qla2xxx/parameters/ql2xtgt_tape_enable", "1\n");
@@ -3140,6 +3149,22 @@ void test_qla_modes(void)
 				    cases[i].hmode ? cases[i].hmode : "-", r, reason);
 		qla_teardown();
 	}
+
+	/* A per-host file holding just the word */
+	qla_setup("dual", NULL);
+	put_file("sys/class/scsi_host/host7/qlini_mode", "disabled\n");
+	TEST_CHECK_(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == 0,
+		    "%s", reason);
+	put_file("sys/class/scsi_host/host7/qlini_mode", "enabled\n");
+	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == -1);
+	TEST_CHECK_(strstr(reason, "host7's is enabled;"), "%s", reason);
+	/* Neither form */
+	put_file("sys/class/scsi_host/host7/qlini_mode",
+		 "Supported options: enabled | disabled | dual | exclusive\n");
+	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == -1);
+	TEST_CHECK_(!strcmp(reason, "cannot read the mode from host7/qlini_mode"),
+		    "%s", reason);
+	qla_teardown();
 
 	/* No module loaded */
 	qla_setup("disabled", NULL);
@@ -3231,6 +3256,13 @@ void test_qla_session_present(void)
 	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 0);
 	tgt_sess("01:02:00  " FC_I2 "  1\n01:03:00  " FC_I1 "  2\n");
 	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 1);
+	/* VM 159 (Linux 7.3.7), the LPe31004 logged in with loop_id 0 */
+	put_file("debug/qla2xxx/qla2xxx_7/tgt_sess",
+		 "qla2xxx_7\n"
+		 "Port ID   Port Name                Handle\n"
+		 "00:00:02  10:00:00:90:fa:cc:8d:7d  0\n");
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, "10:00:00:90:fa:cc:8d:7d") == 1);
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 0);
 	/* Listed after logout with FC_NO_LOOP_ID */
 	tgt_sess("01:03:00  " FC_I1 "  4096\n");
 	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 0);
@@ -3306,12 +3338,41 @@ void test_qla_fence(void)
 	TEST_CHECK_(strstr(status_all_text(), "{\"name\":\"" FC_I2 "\",\"configured\":false,"
 			   "\"present\":true,\"logged_in\":true,"
 			   "\"acl_retained\":\"session active\",\"fence_stuck\":null,"
-			   "\"mapped_luns\":[]}"), "status: %s", status_all_text());
+			   "\"mapped_luns\":[],\"planned_luns\":[]}"), "status: %s", status_all_text());
 	/* Logged out: removed */
 	tgt_sess("01:03:00  " FC_I2 "  4096\n");
 	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
 	TEST_CHECK(!exists(QACL(FC_I2) "%s%s", "", ""));
 	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	qla_teardown();
+}
+
+/*
+ * A hand-wired TPG (VM 159): TPG lun_0..2, links named by targetcli. status
+ * shows the live mappings apart from the planned ones
+ */
+void test_qla_live_mappings(void)
+{
+	char		 p[2048];
+	const char	*st;
+	int		 i;
+
+	qla_setup("disabled", NULL);
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	for (i = 0; i < 3; i++) {
+		snprintf(p, sizeof(p), "mkdir -p %s/" QACL(FC_I1) "/lun_%d %s/" QTPG
+			 "/lun/lun_%d && ln -s ../../lun/lun_%d %s/" QACL(FC_I1)
+			 "/lun_%d/a1b2c3d4%d", cfs_root, i, cfs_root, i, i, cfs_root,
+			 i, i);
+		TEST_ASSERT(system(p) == 0);
+	}
+	put_state("qla2xxx " FC_B "\n");
+	st = status_all_text();
+	TEST_CHECK_(strstr(st, "\"mapped_luns\":[{\"mapped_lun\":0,\"tpg_lun\":0},"
+			   "{\"mapped_lun\":1,\"tpg_lun\":1},{\"mapped_lun\":2,\"tpg_lun\":2}],"
+			   "\"planned_luns\":[{\"mapped_lun\":0,\"tpg_lun\":10},"
+			   "{\"mapped_lun\":1,\"tpg_lun\":11},{\"mapped_lun\":2,\"tpg_lun\":12}]"),
+		    "status: %s", st);
 	qla_teardown();
 }
 
@@ -3479,6 +3540,7 @@ TEST_LIST = {
 	{ "qla_session_present", test_qla_session_present },
 	{ "qla_enable_policy", test_qla_enable_policy },
 	{ "qla_fence", test_qla_fence },
+	{ "qla_live_mappings", test_qla_live_mappings },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

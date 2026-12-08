@@ -2566,6 +2566,63 @@ static void status_stuck(FILE *out, const struct owned *o, const char *tpg,
 		json_str(out, marker_step(o, k));
 }
 
+/*
+ * The mappings configfs holds for ACL dir acl, sorted by mapped LUN:
+ * acls/<init>/lun_M holds one link, of any name, to ../../lun/lun_N
+ */
+#define LIVE_MAPS	1024
+
+static int cmp_maps(const void *a, const void *b)
+{
+	const struct fab_mapping *x = a, *y = b;
+
+	return x->mapped_lun < y->mapped_lun ? -1 :
+	       x->mapped_lun > y->mapped_lun;
+}
+
+static void status_live_maps(FILE *out, const char *acl)
+{
+	struct fab_mapping	*maps = malloc(LIVE_MAPS * sizeof(*maps));
+	char			 p[PATHLEN], l[PATHLEN], *base;
+	DIR			*d, *ld;
+	struct dirent		*e, *le;
+	unsigned		 m, t;
+	ssize_t			 n;
+	int			 i, k = 0;
+
+	if (maps && (d = opendir(acl))) {
+		while (k < LIVE_MAPS && (e = readdir(d))) {
+			if (sscanf(e->d_name, "lun_%u", &m) != 1 ||
+			    mkpath(p, "%s/%s", acl, e->d_name) ||
+			    !(ld = opendir(p)))
+				continue;
+			while ((le = readdir(ld))) {
+				if (le->d_name[0] == '.' ||
+				    mkpath(p, "%s/%s/%s", acl, e->d_name,
+					   le->d_name) ||
+				    (n = readlink(p, l, sizeof(l) - 1)) < 0)
+					continue;
+				l[n] = '\0';
+				base = strrchr(l, '/') ? strrchr(l, '/') + 1 : l;
+				if (sscanf(base, "lun_%u", &t) != 1)
+					continue;
+				maps[k].mapped_lun = m;
+				maps[k++].tpg_lun = t;
+				break;
+			}
+			closedir(ld);
+		}
+		closedir(d);
+		qsort(maps, k, sizeof(*maps), cmp_maps);
+	}
+	fputc('[', out);
+	for (i = 0; i < k; i++)
+		fprintf(out, "%s{\"mapped_lun\":%u,\"tpg_lun\":%u}", i ? "," : "",
+			maps[i].mapped_lun, maps[i].tpg_lun);
+	fputc(']', out);
+	free(maps);
+}
+
 /* One ACL of an FC TPG; a NULL plan entry: an ACL the plan dropped */
 static void status_fc_acl(FILE *out, const struct fabric_ops *ops,
 			  const struct owned *o, const char *tpg,
@@ -2592,7 +2649,13 @@ static void status_fc_acl(FILE *out, const struct fabric_ops *ops,
 		fputs("null", out);
 	fputs(",\"fence_stuck\":", out);
 	status_stuck(out, o, tpg, name);
-	fputs(",\"mapped_luns\":[", out);
+	/* What configfs holds, then what apply would make it */
+	fputs(",\"mapped_luns\":", out);
+	if (acl_present)
+		status_live_maps(out, acl);
+	else
+		fputs("[]", out);
+	fputs(",\"planned_luns\":[", out);
 	for (j = 0; a && j < a->n_maps; j++)
 		fprintf(out, "%s{\"mapped_lun\":%u,\"tpg_lun\":%u}", j ? "," : "",
 			a->maps[j].mapped_lun, a->maps[j].tpg_lun);
@@ -3057,6 +3120,35 @@ static int qla_param(const char *name, char *v, size_t len)
 }
 
 /*
+ * The per-host qlini_mode file (qlini_mode_show(), qla_attr.c) reads
+ *   Supported options: enabled | disabled | dual | exclusive
+ *   Current selection: disabled
+ * the mode is the value after "Current selection:"; a file holding just
+ * the mode word is taken as it is. 0, or -1 when unreadable.
+ */
+static int qla_host_mode(const char *path, char *mode, size_t len)
+{
+	char	buf[512], *sel, *end;
+
+	if (cfs_read(path, buf, sizeof(buf)))
+		return -1;
+	sel = strstr(buf, "Current selection:");
+	if (sel)
+		sel += strlen("Current selection:");
+	else if (!strchr(buf, '\n') && !strchr(buf, ':'))
+		sel = buf;
+	else
+		return -1;
+	sel += strspn(sel, " \t");
+	end = sel + strcspn(sel, " \t\n");
+	*end = '\0';
+	if (!*sel)
+		return -1;
+	snprintf(mode, len, "%s", sel);
+	return 0;
+}
+
+/*
  * Ports serve as targets only: qlini_mode=disabled, or dual with the host's
  * own qlini_mode disabled. That attribute exists only in dual mode
  * (qla_host_attr_is_visible(), drivers/scsi/qla2xxx/qla_attr.c). The other
@@ -3073,7 +3165,11 @@ static int qla_mode_check(const char *host, char *reason, size_t len)
 		return -1;
 	}
 	has_host = !mkpath(p, "%s/class/scsi_host/%s/qlini_mode", sysfs_root,
-			   host) && !cfs_read(p, hmode, sizeof(hmode));
+			   host) && !access(p, F_OK);
+	if (has_host && qla_host_mode(p, hmode, sizeof(hmode))) {
+		snprintf(reason, len, "cannot read the mode from %s/qlini_mode", host);
+		return -1;
+	}
 	if (has_host && strcmp(mode, "dual")) {
 		snprintf(reason, len, "%s has its own qlini_mode (%s) while the qla2xxx qlini_mode is %s; only dual mode has one",
 			 host, hmode, mode);
@@ -3164,8 +3260,11 @@ static int qla_apply_tpg(const char *tpg, const struct fab_tpg_plan *plan)
  * The FC session source: the driver's session list in debugfs,
  * <debugfs>/qla2xxx/qla2xxx_<host_no>/tgt_sess (qla2x00_dfs_tgt_sess_show(),
  * drivers/scsi/qla2xxx/qla_dfs.c), one line per fc_port: port ID, port
- * name (%8phC, "21:00:00:24:ff:00:00:01") and loop ID. A port that logged
- * out may stay listed with loop ID FC_NO_LOOP_ID (0x1000). LIO's own
+ * name (%8phC, "21:00:00:24:ff:00:00:01") and, headed "Handle", its
+ * loop_id (0 is a valid one). A logged-out port stays on vp_fcports:
+ * qlt_free_session_done() (qla_target.c) sets its loop_id to
+ * FC_NO_LOOP_ID (0x1000) through qla2x00_clear_loop_id() but doesn't
+ * unlink it; only qla2x00_free_fcport() does. LIO's own
  * per-session statistics hang off mapped LUNs, which a fenced ACL no
  * longer has. Unreadable (debugfs not mounted): -1, counted as a session.
  */

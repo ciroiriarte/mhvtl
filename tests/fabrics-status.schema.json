@@ -87,10 +87,22 @@
         "initiators": { "type": "array", "items": { "type": "string" } }
       }
     },
+    "mappings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mapped_lun", "tpg_lun"],
+        "properties": {
+          "mapped_lun": { "type": "integer", "minimum": 0 },
+          "tpg_lun": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
     "fcAcl": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "configured", "present", "logged_in", "acl_retained", "fence_stuck", "mapped_luns"],
+      "required": ["name", "configured", "present", "logged_in", "acl_retained", "fence_stuck", "mapped_luns", "planned_luns"],
       "properties": {
         "name": { "type": "string" },
         "configured": { "type": "boolean" },
@@ -105,16 +117,12 @@
           "$ref": "#/$defs/nullableString"
         },
         "mapped_luns": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["mapped_lun", "tpg_lun"],
-            "properties": {
-              "mapped_lun": { "type": "integer", "minimum": 0 },
-              "tpg_lun": { "type": "integer", "minimum": 0 }
-            }
-          }
+          "description": "The mappings configfs holds now",
+          "$ref": "#/$defs/mappings"
+        },
+        "planned_luns": {
+          "description": "The mappings apply would make",
+          "$ref": "#/$defs/mappings"
         }
       }
     },
