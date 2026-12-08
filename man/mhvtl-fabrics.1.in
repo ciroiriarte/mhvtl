@@ -105,8 +105,9 @@ plus ACLs still there that the configuration dropped, with
 \fBconfigured\fR, \fBpresent\fR, \fBlogged_in\fR (\fBnull\fR when the
 driver can't tell), \fBacl_retained\fR (why a dropped ACL is still there:
 \fBsession active\fR, \fBsession unknown\fR, or \fBpending\fR for the
-next \fBapply\fR), \fBfence_stuck\fR and \fBmapped_luns\fR, its
-\fBmapped_lun\fR/\fBtpg_lun\fR pairs.
+next \fBapply\fR), \fBfence_stuck\fR, \fBmapped_luns\fR, the
+\fBmapped_lun\fR/\fBtpg_lun\fR pairs configfs holds now, and
+\fBplanned_luns\fR, the pairs \fBapply\fR would make.
 .TP
 .B fc_stale
 Ports an earlier \fBapply\fR created that are no longer configured, with
