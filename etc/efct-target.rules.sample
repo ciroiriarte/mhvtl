@@ -1,0 +1,22 @@
+# Emulex LPe31000/LPe32000 ports as FC targets for mhvtl-fabrics through efct
+# (experimental; mhvtl-fabrics(1) FIBRE CHANNEL). Copy to
+# /etc/udev/rules.d/70-mhvtl-efct.rules and put the PCI address of each
+# target port in KERNEL== (one PCI function is one port; for fc_host hostN,
+# readlink -f /sys/class/fc_host/hostN/device/.. names it).
+#
+# efct claims only PCI IDs 10df:e307 and 10df:f407 by itself; lpfc takes
+# the others, such as 10df:e300. driver_override hands one function to efct
+# and is lost at reboot, so this rule sets it again when the function
+# appears, before a driver is loaded for it. If lpfc is in the initrd, the
+# rule must be too: rebuild it (update-initramfs -u, or dracut -f).
+#
+# To move a running port now, after stopping whatever uses it:
+#   echo efct > /sys/bus/pci/devices/0000:02:00.2/driver_override
+#   echo 0000:02:00.2 > /sys/bus/pci/drivers/lpfc/unbind
+#   echo 0000:02:00.2 > /sys/bus/pci/drivers_probe
+#
+# At probe efct flashes /lib/firmware/<model>.grp into the adapter when its
+# revision differs: unknown.grp for a function bound with driver_override,
+# LPE31004.grp or LPE36000.grp otherwise. mhvtl-fabrics check and status
+# warn while such a file exists.
+ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:02:00.2", ATTR{driver_override}="efct"

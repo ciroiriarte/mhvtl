@@ -79,9 +79,10 @@ iSCSI target: 10
 # Demo mode: yes
 
 # Fibre Channel: HBA ports in target mode, exported by the fabric of the
-# driver bound to each port: qla2xxx (QLogic, tcm_qla2xxx). Prepare the
-# ports first: qla2xxx-target.conf.sample next to this file. See
-# fabrics.conf(5), FIBRE CHANNEL.
+# driver bound to each port: qla2xxx (QLogic, tcm_qla2xxx) or efct (Emulex,
+# experimental). Prepare the ports first: qla2xxx-target.conf.sample and
+# efct-target.rules.sample next to this file. See fabrics.conf(5), FIBRE
+# CHANNEL.
 #
 #   FC:                  the ports mhvtl-fabrics may use, by WWPN
 #                        (/sys/class/fc_host/hostN/port_name); others are

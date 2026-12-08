@@ -129,7 +129,7 @@
     "fcPort": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["wwpn", "fabric", "driver", "host", "link_state", "speed", "degraded_reason", "fc_tape", "experimental", "rtpi", "present", "enabled", "generate_node_acls", "cache_dynamic_acls", "demo_mode_login_only", "fence_stuck", "luns", "acls"],
+      "required": ["wwpn", "fabric", "driver", "host", "link_state", "speed", "degraded_reason", "fc_tape", "experimental", "rtpi", "present", "enabled", "generate_node_acls", "cache_dynamic_acls", "demo_mode_login_only", "demo_attributes", "fence_stuck", "luns", "acls"],
       "properties": {
         "wwpn": { "type": "string" },
         "fabric": { "$ref": "#/$defs/nullableString" },
@@ -146,6 +146,7 @@
         "generate_node_acls": { "$ref": "#/$defs/nullableInt" },
         "cache_dynamic_acls": { "$ref": "#/$defs/nullableInt" },
         "demo_mode_login_only": { "$ref": "#/$defs/nullableInt" },
+        "demo_attributes": { "enum": ["verified", "mismatch", "unverifiable", null] },
         "fence_stuck": { "$ref": "#/$defs/nullableString" },
         "luns": { "type": "array", "items": { "$ref": "#/$defs/lun" } },
         "acls": { "type": "array", "items": { "$ref": "#/$defs/fcAcl" } }
