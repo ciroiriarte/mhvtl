@@ -435,10 +435,18 @@ static int wait_backstores(const struct fab_conf *conf, char *errbuf,
 
 /* ---- state file ---- */
 
+/* "<fabric> <wwn>": a fabric name, a blank and a name */
+#define STATE_LINE	(32 + FAB_NAME_MAX)
+#define STATE_MAX	(FAB_MAX_TARGETS * 2)
+
 struct owned {
 	int	n;
-	char	wwn[FAB_MAX_TARGETS * 2][FAB_NAME_MAX];
+	char	wwn[STATE_MAX][FAB_NAME_MAX];
 	int	fw;	/* this tool loaded the nftables table */
+	/* Lines of other fabrics, written back verbatim and in order */
+	int	n_other;
+	int	other_lost;	/* more than STATE_MAX: never rewrite */
+	char	other[STATE_MAX][STATE_LINE];
 };
 
 static int conf_has_wwn(const struct fab_conf *conf, const char *wwn)
@@ -465,24 +473,52 @@ static FILE *open_nofollow(const char *path, int flags, const char *mode)
 	return fp;
 }
 
+static int is_owned(const struct owned *o, const char *wwn)
+{
+	int i;
+
+	for (i = 0; i < o->n; i++)
+		if (!strcmp(o->wwn[i], wwn))
+			return 1;
+	return 0;
+}
+
+/*
+ * The targets of ops this tool owns. Lines of other fabrics are kept as
+ * they are, so applying or removing one fabric never forgets another's
+ * targets. The nftables table filters iSCSI portals, so its line belongs
+ * to iSCSI.
+ */
 static void state_read(const struct fabric_ops *ops, struct owned *o)
 {
 	FILE	*fp = open_nofollow(fab_state_path, O_RDONLY, "r");
-	char	 fabric[32], wwn[FAB_NAME_MAX];
+	char	*line = NULL, fabric[32], wwn[FAB_NAME_MAX];
+	size_t	 size = 0;
+	ssize_t	 len;
 
-	o->n = o->fw = 0;
+	o->n = o->fw = o->n_other = o->other_lost = 0;
 	if (!fp)
 		return;
-	while (o->n < (int)(sizeof(o->wwn) / sizeof(o->wwn[0])) &&
-	       fscanf(fp, "%31s %223s", fabric, wwn) == 2)
-		/* Not fab_valid_iscsi_name(): a target created under looser
-		 * name rules must still be found and removed. A name empty
-		 * up to a NUL would name the fabric directory itself. */
-		if (!strcmp(fabric, ops->name) && wwn[0] && wwn[0] != '.' &&
-		    !strchr(wwn, '/'))
-			strcpy(o->wwn[o->n++], wwn);
-		else if (!strcmp(fabric, "nft") && !strcmp(wwn, FAB_NFT_TABLE))
+	while ((len = getline(&line, &size, fp)) >= 0) {
+		if (len && line[len - 1] == '\n')
+			line[--len] = '\0';
+		/* Longer than "<fabric> <name>" can be: no fabric's line */
+		if (len >= STATE_LINE ||
+		    sscanf(line, "%31s %223s", fabric, wwn) != 2)
+			continue;
+		if (!strcmp(fabric, ops->name)) {
+			if (o->n < STATE_MAX && ops->valid_wwn(wwn))
+				strcpy(o->wwn[o->n++], wwn);
+		} else if (ops == &fabric_iscsi && !strcmp(fabric, "nft") &&
+			   !strcmp(wwn, FAB_NFT_TABLE)) {
 			o->fw = 1;
+		} else if (o->n_other < STATE_MAX) {
+			snprintf(o->other[o->n_other++], STATE_LINE, "%s", line);
+		} else {
+			o->other_lost = 1;
+		}
+	}
+	free(line);
 	fclose(fp);
 }
 
@@ -494,9 +530,11 @@ static int target_exists(const struct fabric_ops *ops, const char *wwn)
 }
 
 /*
- * Record the configured targets, plus any owned target that is still in
- * configfs although it should be gone, so a later remove retries it, and
- * whether the nftables table may be loaded.
+ * Record the configured targets this tool owns (all of them when
+ * ops->own_existing), plus any owned target that is still in configfs
+ * although it should be gone, so a later remove retries it, whether the
+ * nftables table may be loaded, and the other fabrics' lines. conf may be
+ * NULL: no target configured.
  */
 static int state_write(const struct fabric_ops *ops, const struct fab_conf *conf,
 		       const struct owned *old, int fw)
@@ -505,6 +543,11 @@ static int state_write(const struct fabric_ops *ops, const struct fab_conf *conf
 	FILE	*fp;
 	int	 i;
 
+	/* Rewriting would drop lines of other fabrics */
+	if (old && old->other_lost) {
+		errno = EOVERFLOW;
+		return -1;
+	}
 	if (mkpath(tmp, "%s.tmp", fab_state_path))
 		return -1;
 	unlink(tmp);
@@ -514,10 +557,14 @@ static int state_write(const struct fabric_ops *ops, const struct fab_conf *conf
 	/* First, so state_read() sees it whatever the number of targets */
 	if (fw)
 		fprintf(fp, "nft %s\n", FAB_NFT_TABLE);
-	for (i = 0; i < conf->n_targets; i++)
-		fprintf(fp, "%s %s\n", ops->name, conf->targets[i].wwn);
+	for (i = 0; old && i < old->n_other; i++)
+		fprintf(fp, "%s\n", old->other[i]);
+	for (i = 0; conf && i < conf->n_targets; i++)
+		if (ops->own_existing ||
+		    (old && is_owned(old, conf->targets[i].wwn)))
+			fprintf(fp, "%s %s\n", ops->name, conf->targets[i].wwn);
 	for (i = 0; old && i < old->n; i++)
-		if (!conf_has_wwn(conf, old->wwn[i]) &&
+		if ((!conf || !conf_has_wwn(conf, old->wwn[i])) &&
 		    target_exists(ops, old->wwn[i]))
 			fprintf(fp, "%s %s\n", ops->name, old->wwn[i]);
 	if (fclose(fp))
@@ -579,22 +626,33 @@ int fab_remove(const struct fabric_ops *ops, const struct fab_conf *conf,
 	state_read(ops, &o);
 	for (i = 0; i < o.n; i++)
 		remove_target(ops, o.wwn[i]);
-	for (i = 0; i < conf->n_targets; i++)
+	/* A configured target not in the state is this tool's only when
+	 * the fabric's names are (ops->own_existing) */
+	for (i = 0; ops->own_existing && i < conf->n_targets; i++)
 		remove_target(ops, conf->targets[i].wwn);
 
 	for (i = 0; i < o.n; i++)
 		if (target_exists(ops, o.wwn[i]))
 			ret = -1;
-	for (i = 0; i < conf->n_targets; i++)
+	for (i = 0; ops->own_existing && i < conf->n_targets; i++)
 		if (target_exists(ops, conf->targets[i].wwn))
 			ret = -1;
-	/* A target left behind keeps the nftables table */
+	/* A target left behind keeps its line and the nftables table */
 	if (ret) {
 		set_err(errbuf, errlen, "targets left behind");
 		return -1;
 	}
 	if (o.fw && fab_firewall_remove(errbuf, errlen))
 		return -1;
+	/* Every owned target is gone: keep only other fabrics' lines */
+	if (o.n_other || o.other_lost) {
+		if (state_write(ops, NULL, &o, 0)) {
+			set_err(errbuf, errlen, "cannot write %s: %s",
+				fab_state_path, strerror(errno));
+			return -1;
+		}
+		return 0;
+	}
 	unlink(fab_state_path);
 	return 0;
 }
@@ -1022,16 +1080,42 @@ static int current_demo_mode(const char *tpg)
 }
 
 static int apply_target(const struct fabric_ops *ops, const struct fab_target *t,
-			const struct fab_conf *conf, char *errbuf, size_t errlen)
+			const struct fab_conf *conf, struct owned *o,
+			char *errbuf, size_t errlen)
 {
 	char		 tpg[PATHLEN], p[PATHLEN], q[PATHLEN];
 	DIR		*d;
 	struct dirent	*e;
-	int		 i, j;
+	int		 i, j, existed;
 
 	if (mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, ops->name, t->wwn) ||
 	    mkpath(p, "%s/%s/%s", cfs_root, ops->name, t->wwn) ||
-	    cfs_mkdir(p) || cfs_mkdir(tpg)) {
+	    ((existed = is_dir(p)), cfs_mkdir(p))) {
+		set_err(errbuf, errlen, "%s: cannot create target: %s",
+			t->wwn, strerror(errno));
+		return -1;
+	}
+	/*
+	 * A target directory this run created is this tool's, also when
+	 * apply fails later on, so remove finds it. One that was there
+	 * already is only when the state file lists it or the fabric's
+	 * names are this tool's (ops->own_existing, recorded before).
+	 */
+	if (!existed && is_dir(p) && !ops->own_existing &&
+	    !is_owned(o, t->wwn)) {
+		if (o->n == STATE_MAX) {
+			set_err(errbuf, errlen, "%s: more than %d targets to record in %s",
+				t->wwn, STATE_MAX, fab_state_path);
+			return -1;
+		}
+		strcpy(o->wwn[o->n++], t->wwn);
+		if (state_write(ops, conf, o, conf->n_networks != 0)) {
+			set_err(errbuf, errlen, "cannot write %s: %s",
+				fab_state_path, strerror(errno));
+			return -1;
+		}
+	}
+	if (cfs_mkdir(tpg)) {
 		set_err(errbuf, errlen, "%s: cannot create target: %s",
 			t->wwn, strerror(errno));
 		return -1;
@@ -1240,7 +1324,8 @@ int fab_apply(const struct fabric_ops *ops, const struct fab_conf *conf,
 	}
 
 	for (i = 0; i < conf->n_targets; i++)
-		if (apply_target(ops, &conf->targets[i], conf, errbuf, errlen))
+		if (apply_target(ops, &conf->targets[i], conf, &o, errbuf,
+				 errlen))
 			return -1;
 
 	/* Narrow the filter to the ports still in use */
@@ -1584,8 +1669,20 @@ static void iscsi_status_endpoints(FILE *out, const char *tpg)
 	fputc(']', out);
 }
 
+/*
+ * Not fab_valid_iscsi_name(): a target created under looser name rules
+ * must still be found and removed. A name empty up to a NUL would name the
+ * fabric directory itself.
+ */
+static int iscsi_valid_wwn(const char *wwn)
+{
+	return wwn[0] && wwn[0] != '.' && !strchr(wwn, '/');
+}
+
 const struct fabric_ops fabric_iscsi = {
 	.name			= "iscsi",
+	.own_existing		= 1,
+	.valid_wwn		= iscsi_valid_wwn,
 	.apply_endpoints	= iscsi_apply_endpoints,
 	.apply_tpg		= iscsi_apply_tpg,
 	.apply_acl		= iscsi_apply_acl,
