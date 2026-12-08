@@ -255,6 +255,13 @@ initiator WWPNs to fabrics.conf (see fabrics.conf(5)), run
 	                       (a target toggle hung on 6.12), status warns
 	EL9 5.14               no FC target modules
 
+Emulex LPe31000/LPe32000 ports work through efct, experimentally: bind
+each target port's PCI function to efct with driver_override
+(/usr/share/mhvtl/efct-target.rules.sample is a udev example) and keep
+efct firmware images (unknown.grp) out of /lib/firmware, since efct
+flashes them at probe. remove keeps efct ACLs (efct shows no sessions), see
+mhvtl-fabrics(1).
+
 A port that can't be used (missing, offline once enabled, not in target
 mode, or holding a target mhvtl-fabrics didn't create) is reported and left
 alone while the others are exported: mhvtl-fabrics exits 4 and the unit

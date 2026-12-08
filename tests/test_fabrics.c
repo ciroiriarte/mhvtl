@@ -2056,8 +2056,11 @@ static void fc_teardown(void)
 	fakefc_session = fakefc_disable = 0;
 	fab_fence_timeout = FAB_FENCE_TIMEOUT;
 	fab_force_clear_wwn[0] = fab_force_clear_acl[0] = '\0';
+	fab_link_wait = FAB_LINK_WAIT;
+	snprintf(fab_firmware_root, sizeof(fab_firmware_root), "/lib/firmware");
 	fab_fc_fabrics[0] = &fabric_qla2xxx;
-	fab_fc_fabrics[1] = NULL;
+	fab_fc_fabrics[1] = &fabric_efct;
+	fab_fc_fabrics[2] = NULL;
 	snprintf(sysfs_root, sizeof(sysfs_root), "/sys");
 	fake_teardown();
 }
@@ -3513,6 +3516,305 @@ void test_qla_live_mappings(void)
 	qla_teardown();
 }
 
+/* ---- efct ---- */
+
+#define FC_E	"10:00:00:90:fa:cc:8d:7c"
+#define ETPG	"efct/" FC_E "/tpgt_1"
+#define EACL(init)	ETPG "/acls/" init
+
+/* host9 runs FC_E under efct (driver_override), link up */
+static void efct_ports(void)
+{
+	fake_fc_host("host9", FC_E, "efct");
+	put_file("sys/class/fc_host/host9/port_state", "Online\n");
+	put_file("sys/class/fc_host/host9/speed", "16 Gbit\n");
+	snprintf(fab_firmware_root, sizeof(fab_firmware_root), "%s/firmware",
+		 root);
+	fab_link_wait = 0;
+}
+
+static void efct_setup(void)
+{
+	fc_setup();
+	efct_ports();
+	fab_fc_fabrics[0] = &fabric_efct;
+	fab_fc_fabrics[1] = NULL;
+}
+
+/*
+ * FC_E's TPG as efct shows it right after mkdir (enable 0, the driver's
+ * attribute defaults), owned. sdw: what attrib/session_deletion_wait reads,
+ * "0" as on a kernel whose attribute files miss the TPG.
+ */
+static void efct_tpg(const char *sdw)
+{
+	FILE *fp;
+
+	put_file("target/" ETPG "/enable", "0\n");
+	put_file("target/" ETPG "/rtpi", "0x0\n");
+	put_file("target/" ETPG "/attrib/session_deletion_wait", sdw);
+	put_file("target/" ETPG "/attrib/demo_mode_login_only", "1\n");
+	put_file("target/" ETPG "/attrib/generate_node_acls", "1\n");
+	fp = fopen(state, "a");
+	TEST_ASSERT(fp != NULL);
+	fputs("efct " FC_E "\n", fp);
+	fclose(fp);
+}
+
+void test_efct_apply_tpg(void)
+{
+	char		*log = NULL, *login, *gen, *lun, *enable;
+	const char	*st;
+
+	efct_setup();
+	efct_tpg("1\n");
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	TEST_ASSERT_(apply_logged(&log) == 0, "%s", err);
+	login = strstr(log, "write " ETPG "/attrib/demo_mode_login_only 1\n");
+	gen = strstr(log, "write " ETPG "/attrib/generate_node_acls 0\n");
+	lun = strstr(log, "mkdir " ETPG "/lun/lun_");
+	enable = strstr(log, "write " ETPG "/enable 1\n");
+	TEST_CHECK_(login && gen && lun && login < gen && gen < lun,
+		    "attributes not before the first LUN:\n%s", log);
+	TEST_CHECK_(enable && enable > lun, "enable:\n%s", log);
+	TEST_CHECK_(!strstr(log, "session_deletion_wait"), "%s", log);
+	free(log);
+	log = NULL;
+	TEST_CHECK(links_to(EACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	st = status_all_text();
+	TEST_CHECK_(strstr(st, "{\"wwpn\":\"" FC_E "\",\"fabric\":\"efct\","
+			   "\"driver\":\"efct\",\"host\":\"host9\","
+			   "\"link_state\":\"Online\",\"speed\":\"16 Gbit\","
+			   "\"degraded_reason\":null,\"fc_tape\":false,"
+			   "\"experimental\":true,\"rtpi\":0,\"present\":true,"
+			   "\"enabled\":true,\"generate_node_acls\":0,"
+			   "\"cache_dynamic_acls\":null,\"demo_mode_login_only\":1,"
+			   "\"demo_attributes\":\"verified\","),
+		    "status: %s", st);
+	TEST_CHECK_(strstr(st, "\"warnings\":[]}"), "status: %s", st);
+
+	/* Enabled: not written again */
+	TEST_ASSERT_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(!strstr(log, "/enable"), "%s", log);
+	free(log);
+	fc_teardown();
+}
+
+/*
+ * attrib/session_deletion_wait doesn't read 1: the attribute files don't
+ * reach the TPG, so nothing is written there; apply goes on
+ */
+void test_efct_attrs_unverifiable(void)
+{
+	char *log = NULL;
+
+	efct_setup();
+	efct_tpg("0\n");
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	TEST_ASSERT_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(!strstr(log, "/attrib/"), "wrote attributes:\n%s", log);
+	TEST_CHECK_(strstr(log, "write " ETPG "/enable 1\n") != NULL, "%s", log);
+	free(log);
+	TEST_CHECK_(strstr(status_all_text(), "\"demo_attributes\":\"unverifiable\","),
+		    "status: %s", status_all_text());
+	fc_teardown();
+}
+
+/* An attribute that doesn't read back: reported, not fatal */
+void test_efct_attrs_mismatch(void)
+{
+	char p[2048];
+
+	efct_setup();
+	efct_tpg("1\n");
+	snprintf(p, sizeof(p), "rm %s/" ETPG "/attrib/generate_node_acls && "
+		 "ln -s /dev/null %s/" ETPG "/attrib/generate_node_acls",
+		 cfs_root, cfs_root);
+	TEST_ASSERT(system(p) == 0);
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(links_to(EACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	TEST_CHECK_(strstr(status_all_text(), "\"demo_attributes\":\"mismatch\","),
+		    "status: %s", status_all_text());
+	fc_teardown();
+}
+
+/* A TPG other than tpgt_1: degraded, nothing created */
+void test_efct_second_tpg(void)
+{
+	char	*log = NULL;
+	char	 reason[256];
+
+	efct_setup();
+	efct_tpg("1\n");
+	put_file("target/efct/" FC_E "/tpgt_2/enable", "0\n");
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(strstr(err, "FC port " FC_E ": efct/" FC_E "/tpgt_2 exists: efct runs one TPG per port"),
+		    "%s", err);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	log = NULL;
+
+	/* Only tpgt_2, no state: still no tpgt_1 */
+	fc_teardown();
+	efct_setup();
+	put_file("target/efct/" FC_E "/tpgt_2/enable", "1\n");
+	TEST_CHECK(fabric_efct.check_port(FC_E, reason, sizeof(reason)) == -1);
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	TEST_CHECK(!exists(ETPG "%s%s", "", ""));
+	fc_teardown();
+}
+
+void test_efct_enable(void)
+{
+	char	*log = NULL, reason[256];
+
+	efct_setup();
+	efct_tpg("1\n");
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+
+	/* Neither 0 nor 1: refused, nothing written to enable */
+	put_file("target/" ETPG "/enable", "2\n");
+	TEST_CHECK(apply_logged(&log) == -1);
+	TEST_CHECK_(strstr(err, FC_E ": cannot enable"), "%s", err);
+	TEST_CHECK_(!strstr(log, "/enable"), "%s", log);
+	free(log);
+	log = NULL;
+
+	/* Written, but the link doesn't come up */
+	put_file("target/" ETPG "/enable", "0\n");
+	put_file("sys/class/fc_host/host9/port_state", "Offline\n");
+	TEST_CHECK(apply_logged(&log) == -1);
+	TEST_CHECK_(strstr(err, FC_E ": cannot enable: ") &&
+		    strstr(err, strerror(ENOLINK)), "%s", err);
+	TEST_CHECK_(strstr(log, "write " ETPG "/enable 1\n") != NULL, "%s", log);
+	free(log);
+	log = NULL;
+
+	/* Then enable reads 1 with the link down: degraded by its link */
+	TEST_CHECK(fabric_efct.check_port(FC_E, reason, sizeof(reason)) == 1);
+	TEST_CHECK_(!strcmp(reason, "host9: link Offline"), "%s", reason);
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strstr(log, "/enable"), "%s", log);
+	free(log);
+	log = NULL;
+
+	/* Link up: enable reads 1, so it isn't written again */
+	put_file("sys/class/fc_host/host9/port_state", "Online\n");
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(!strstr(log, "/enable"), "%s", log);
+	free(log);
+	fc_teardown();
+}
+
+/*
+ * No session source: a revoked initiator's ACL is unmapped and kept at
+ * once, without waiting out the fence timeout; remove never writes
+ * enable and keeps the ACLs (exit 4)
+ */
+void test_efct_fence(void)
+{
+	char			*log = NULL;
+	struct fab_fc_target	*r;
+	time_t			 t0;
+	const char		*st;
+	size_t			 len = 0;
+
+	efct_setup();
+	efct_tpg("1\n");
+	r = fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	strcpy(r->initiators[r->n_initiators++], FC_I2);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	r->n_initiators = 1;
+	t0 = time(NULL);
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(time(NULL) - t0 < 5, "waited %ld s", (long)(time(NULL) - t0));
+	TEST_CHECK_(strstr(log, "unlink " EACL(FC_I2) "/lun_0/lun\n") &&
+		    !strstr(log, "rmdir " EACL(FC_I2) "\n") &&
+		    !strstr(log, "/enable"), "%s", log);
+	free(log);
+	log = NULL;
+	st = status_all_text();
+	TEST_CHECK_(strstr(st, "{\"name\":\"" FC_I2 "\",\"configured\":false,"
+			   "\"present\":true,\"logged_in\":null,"
+			   "\"acl_retained\":\"session unknown\",\"fence_stuck\":null,"
+			   "\"mapped_luns\":[],\"planned_luns\":[]}") &&
+		    strstr(st, "{\"name\":\"" FC_I1 "\",\"configured\":true,"
+			   "\"present\":true,\"logged_in\":null,"
+			   "\"acl_retained\":null,"), "status: %s", st);
+
+	cfs_fake_log = open_memstream(&log, &len);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 1);
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+	TEST_CHECK_(strstr(log, "rmdir " ETPG "/lun/lun_10\n") &&
+		    !strstr(log, "/enable") && !strstr(log, "rmdir " EACL(FC_I1) "\n"),
+		    "%s", log);
+	free(log);
+	TEST_CHECK(exists(EACL(FC_I1) "%s%s", "", ""));
+	TEST_CHECK(exists(EACL(FC_I2) "%s%s", "", ""));
+	TEST_CHECK(!exists(ETPG "/lun/lun_10%s%s", "", ""));
+	TEST_CHECK_(!strcmp(state_text(), "efct " FC_E "\n"), "state: %s",
+		    state_text());
+	fc_teardown();
+}
+
+/* An efct firmware image in /lib/firmware: warned about, check and status */
+void test_efct_firmware_warning(void)
+{
+	char	*out = NULL;
+	size_t	 len = 0;
+	FILE	*fp;
+
+	efct_setup();
+	fc_lib(&conf, 10, 2, 0, FC_E, FC_I1);
+	put_file("firmware/unknown.grp", "x");
+	TEST_CHECK_(strstr(status_all_text(), "\"warnings\":[\"efct: ") &&
+		    strstr(status_all_text(), "/firmware/unknown.grp exists: efct flashes it"),
+		    "status: %s", status_all_text());
+	fp = open_memstream(&out, &len);
+	TEST_CHECK(fab_check_fc(fp, &conf) == 0);
+	fclose(fp);
+	TEST_CHECK_(strstr(out, "warning: efct: ") != NULL, "check: %s", out);
+	free(out);
+	fc_teardown();
+}
+
+/* qla2xxx and efct ports from one apply and one state file */
+void test_efct_mixed_qla(void)
+{
+	const char *st;
+
+	qla_setup("disabled", NULL);
+	efct_ports();
+	fab_fc_fabrics[1] = &fabric_efct;
+	fab_fc_fabrics[2] = NULL;
+	efct_tpg("1\n");
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	fc_lib(&conf, 20, 2, 0, FC_E, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(links_to(QACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	TEST_CHECK(links_to(EACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_22"));
+	TEST_CHECK_(strstr(state_text(), "qla2xxx " FC_B "\n") &&
+		    strstr(state_text(), "efct " FC_E "\n"), "state: %s",
+		    state_text());
+	st = status_all_text();
+	TEST_CHECK_(strstr(st, "\"fabric\":\"qla2xxx\",\"driver\":\"qla2xxx\"") &&
+		    strstr(st, "\"fabric\":\"efct\",\"driver\":\"efct\""),
+		    "status: %s", st);
+	/* remove: qla2xxx's target gone, efct's kept with its ACL (exit 4) */
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK(!exists("qla2xxx/" FC_B "%s%s", "", ""));
+	TEST_CHECK(exists(EACL(FC_I1) "%s%s", "", ""));
+	TEST_CHECK_(!strcmp(state_text(), "efct " FC_E "\n"), "state: %s",
+		    state_text());
+	qla_teardown();
+}
+
 /* ---- status schema 2 (tests/test_fabrics_status_schema.sh) ---- */
 
 static int starts(const char *s, const char *prefix)
@@ -3538,8 +3840,9 @@ static void dump_status(const char *name, const char *st)
 
 /*
  * FC on top of whatever conf holds: library 10 on qla2xxx port FC_B with
- * I2 revoked while logged in, port FC_C bound to lpfc (degraded), a stale
- * owned port, kernel 6.12 (a warning)
+ * I2 revoked while logged in, port FC_C bound to lpfc (degraded), the
+ * library also on efct port FC_E, a stale owned port, kernel 6.12 (a
+ * warning)
  */
 static void status_fc_fixture(void)
 {
@@ -3547,13 +3850,18 @@ static void status_fc_fixture(void)
 	FILE			*fp;
 
 	fake_fc_host("host8", FC_C, "lpfc");
+	efct_ports();
+	fab_fc_fabrics[1] = &fabric_efct;
+	fab_fc_fabrics[2] = NULL;
 	strcpy(fab_kernel_release, "6.12.118+deb13-amd64");
 	r = fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
 	strcpy(r->initiators[r->n_initiators++], FC_I2);
 	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	efct_tpg("1\n");
 	r->n_initiators = 1;
-	r->n_ports = 0;			/* every port: FC_B and FC_C */
+	r->n_ports = 0;			/* every port: FC_B, FC_C, FC_E */
 	fc_port(&conf, FC_C);
+	fc_port(&conf, FC_E);
 	tgt_sess("01:03:00  " FC_I2 "  2\n");
 	fab_fence_timeout = 0;
 	TEST_ASSERT(fab_apply_all(&conf, err, sizeof(err)) == 1);
@@ -3682,6 +3990,14 @@ TEST_LIST = {
 	{ "qla_link_down_retires_acl", test_qla_link_down_retires_acl },
 	{ "qla_degraded_keeps_acl", test_qla_degraded_keeps_acl },
 	{ "qla_remove_link_down", test_qla_remove_link_down },
+	{ "efct_apply_tpg", test_efct_apply_tpg },
+	{ "efct_attrs_unverifiable", test_efct_attrs_unverifiable },
+	{ "efct_attrs_mismatch", test_efct_attrs_mismatch },
+	{ "efct_second_tpg", test_efct_second_tpg },
+	{ "efct_enable", test_efct_enable },
+	{ "efct_fence", test_efct_fence },
+	{ "efct_firmware_warning", test_efct_firmware_warning },
+	{ "efct_mixed_qla", test_efct_mixed_qla },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

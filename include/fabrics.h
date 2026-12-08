@@ -310,6 +310,11 @@ struct fabric_ops {
 	/* TPG attributes and parameters; on a re-run the TPG is enabled */
 	int		(*apply_tpg)(const char *tpg,
 				     const struct fab_tpg_plan *plan);
+	/*
+	 * Enable tpg, last: 0, or -1 with errno. NULL: write 1 unless it
+	 * reads 1.
+	 */
+	int		(*enable_tpg)(const char *tpg);
 	/* Per-ACL attributes and authentication */
 	int		(*apply_acl)(const char *acl,
 				     const struct fab_acl_plan *acl_plan);
@@ -343,6 +348,12 @@ struct fabric_ops {
 	int		(*disable_on_remove)(void);
 	/* status: the fabric is experimental (FC; known kernel defects) */
 	int		experimental;
+	/*
+	 * status: whether the demo mode attributes apply_tpg sets on tpg
+	 * can be read back: "verified", "mismatch" or "unverifiable" (the
+	 * kernel's attribute files don't reach the TPG). NULL: not reported.
+	 */
+	const char	*(*attr_state)(const char *tpg);
 	/* status: FC-Tape enabled on the fabric's ports: 1, 0, -1 unknown */
 	int		(*fc_tape)(void);
 	/* status: a warning about the fabric on this host into buf, or 0 */
@@ -359,6 +370,8 @@ int fab_fence_unmap(const char *tpg, const char *acl, const unsigned *mapped,
 extern const struct fabric_ops fabric_iscsi;
 /* QLogic tcm_qla2xxx, for ports bound to qla2xxx */
 extern const struct fabric_ops fabric_qla2xxx;
+/* Emulex efct, for ports bound to efct (driver_override); experimental */
+extern const struct fabric_ops fabric_efct;
 
 /*
  * The FC fabrics, NULL-terminated. An FC port is exported by the one whose
@@ -372,6 +385,14 @@ extern char sysfs_root[512];
 extern char fab_debugfs_root[512];
 /* Kernel release ("7.3.4-1-pve"); "" (the default): the running kernel's */
 extern char fab_kernel_release[64];
+/* Firmware directory, normally /lib/firmware: efct's update images */
+extern char fab_firmware_root[512];
+/*
+ * Seconds apply waits for an efct port's link after enabling its target
+ * (FAB_LINK_WAIT)
+ */
+#define FAB_LINK_WAIT		10
+extern int fab_link_wait;
 
 /*
  * The fc_host of FC port wwn: its name ("host7") in host, 0, or -1 when no

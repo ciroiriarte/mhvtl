@@ -49,8 +49,11 @@ char fab_state_path[512] = "/run/mhvtl/fabrics.state";
 char sysfs_root[512] = "/sys";
 char fab_debugfs_root[512] = "/sys/kernel/debug";
 char fab_kernel_release[64];
+char fab_firmware_root[512] = "/lib/firmware";
+int fab_link_wait = FAB_LINK_WAIT;
 const struct fabric_ops *fab_fc_fabrics[FAB_MAX_FC_FABRICS + 1] = {
 	&fabric_qla2xxx,
+	&fabric_efct,
 };
 int fab_fence_timeout = FAB_FENCE_TIMEOUT;
 char fab_force_clear_wwn[FAB_WWN_MAX];
@@ -1792,7 +1795,8 @@ static int apply_tpg_plan(struct run *r, const struct fab_tpg_plan *pl,
 	}
 
 	/* Kernels before 5.16 reject enabling an enabled iSCSI TPG */
-	if (mkpath(p, "%s/enable", tpg) ||
+	if (ops->enable_tpg ? ops->enable_tpg(tpg) :
+	    mkpath(p, "%s/enable", tpg) ||
 	    ((cfs_read(p, q, sizeof(q)) || strcmp(q, "1")) &&
 	     cfs_write(p, "1"))) {
 		set_err(errbuf, errlen, "%s: cannot enable: %s",
@@ -2329,6 +2333,16 @@ int fab_check_fc(FILE *out, const struct fab_conf *conf)
 		if (tpgs.plan[i]->degraded)
 			fprintf(out, "FC port %s degraded: %s\n",
 				tpgs.plan[i]->wwn_dir, tpgs.plan[i]->reason);
+	/* The warnings status shows, for the fabrics running a port */
+	for (k = 1; k < n_runs; k++) {
+		char warn[512];
+
+		for (i = 0; i < runs[k].n && runs[k].plan[i]->ops != runs[k].ops; i++)
+			;
+		if (i < runs[k].n && runs[k].ops->status_warning &&
+		    runs[k].ops->status_warning(warn, sizeof(warn)))
+			fprintf(out, "warning: %s\n", warn);
+	}
 	/* What apply would refuse, in err rather than as warnings */
 	fab_force = 0;
 	err[0] = '\0';
@@ -2761,6 +2775,9 @@ static void status_port(FILE *out, const struct fab_tpg_plan *pl,
 	json_file_num(out, present ? tpg : "", "attrib/cache_dynamic_acls");
 	fputs(",\"demo_mode_login_only\":", out);
 	json_file_num(out, present ? tpg : "", "attrib/demo_mode_login_only");
+	fputs(",\"demo_attributes\":", out);
+	json_str_null(out, present && ops->attr_state ? ops->attr_state(tpg) :
+		      NULL);
 	fputs(",\"fence_stuck\":", out);
 	status_stuck(out, present ? o : NULL, tpg, "-");
 	fputs(",\"luns\":[", out);
@@ -3441,4 +3458,215 @@ const struct fabric_ops fabric_qla2xxx = {
 	.disable_on_remove	= qla_disable_on_remove,
 	.fc_tape		= qla_fc_tape,
 	.status_warning		= qla_status_warning,
+};
+
+/* ---- efct ---- */
+
+/*
+ * Emulex efct (drivers/scsi/elx/efct/efct_lio.c), experimental. What the
+ * code relies on (docs/design/fc-transport.md section 3):
+ *   - One TPG per port: efct_lio_make_tpg() points the port at the TPG it
+ *     makes (efct->tgt_efct.tpg = tpg), so a second one takes the port
+ *     from the first; a port with any TPG but tpgt_1 is left alone.
+ *   - The port starts offline; writing 1 to enable brings it online, but
+ *     efct_lio_tpg_enable_store() sets the flag before
+ *     efct_xport_control() can fail, so enable reading 1 proves nothing.
+ *     Writing 0 doesn't stop the target (it drops the nport and the link
+ *     bounces), so remove never writes it.
+ *   - efct_lio_check_demo_mode() returns 1 whatever generate_node_acls
+ *     says: an initiator without an ACL always logs in, and only
+ *     demo_mode_login_only=1 (the driver default) keeps it without LUNs.
+ *   - No session list: efct and LIO show nothing per explicit ACL once its
+ *     mapped LUNs are gone, so a dropped ACL is always kept.
+ */
+
+/* What apply_tpg writes, in order, and status reads back */
+static const char *const efct_attrs[][2] = {
+	{ "demo_mode_login_only", "1" },
+	{ "generate_node_acls", "0" },
+};
+
+/*
+ * Whether efct's attrib/ files reach the TPG. Mainline's DEF_EFCT_TPG_ATTRIB
+ * handlers find it with to_tpg() instead of attrib_to_tpg(), 544 bytes off
+ * on PVE 7.3.7: show and store then use memory past the end of the TPG, a
+ * store is lost (and out of bounds), and a value written reads back from
+ * the same wrong place, so a read-back can't tell. session_deletion_wait,
+ * which this tool never writes and efct_lio_make_tpg() sets to 1, can: it
+ * reads 1 only where the handlers reach the TPG (or an administrator set
+ * it back to 1). On kernels with the attrib_to_tpg() fix it reads 1 unless
+ * someone wrote 0, which only costs the verification. Found on VM 159
+ * (umbrella .omc/itest/fc-m1/k0-findings.md; docs/design/fc-transport.md
+ * section 3, f171b32).
+ *
+ * Residual risk: on an unfixed kernel the probe reads slab slack after the
+ * TPG, normally 0 (kzalloc zeroes the slot) but not guaranteed. A stray 1
+ * there would let the two writes below through: 4-byte stores into that
+ * slack (inside the 2048-byte slot on PVE 7.3.7), lost, and out of bounds
+ * as KASAN sees it. Accepted while efct is experimental.
+ */
+static int efct_attrs_live(const char *tpg)
+{
+	char	p[PATHLEN], v[16];
+
+	return !mkpath(p, "%s/attrib/session_deletion_wait", tpg) &&
+	       !cfs_read(p, v, sizeof(v)) && !strcmp(v, "1");
+}
+
+static const char *efct_attr_state(const char *tpg)
+{
+	char	p[PATHLEN], v[16];
+	size_t	i;
+
+	if (!efct_attrs_live(tpg))
+		return "unverifiable";
+	for (i = 0; i < sizeof(efct_attrs) / sizeof(efct_attrs[0]); i++)
+		if (mkpath(p, "%s/attrib/%s", tpg, efct_attrs[i][0]) ||
+		    cfs_read(p, v, sizeof(v)) || strcmp(v, efct_attrs[i][1]))
+			return "mismatch";
+	return "verified";
+}
+
+static int efct_check_port(const char *wwn, char *reason, size_t len)
+{
+	char		 host[64], p[PATHLEN];
+	DIR		*d;
+	struct dirent	*e;
+
+	if (fab_fc_host(wwn, host, sizeof(host))) {
+		snprintf(reason, len, "no FC host has this port name");
+		return -1;
+	}
+	if (!mkpath(p, "%s/efct/%s", cfs_root, wwn) && (d = opendir(p))) {
+		while ((e = readdir(d))) {
+			if (strncmp(e->d_name, "tpgt_", 5) || !strcmp(e->d_name, TPG))
+				continue;
+			snprintf(reason, len, "efct/%s/%.32s exists: efct runs one TPG per port, and another one takes the port from the first; remove it",
+				 wwn, e->d_name);
+			closedir(d);
+			return -1;
+		}
+		closedir(d);
+	}
+	return fc_link_check("efct", wwn, host, reason, len);
+}
+
+/*
+ * Before any LUN: demo_mode_login_only=1 keeps initiators without an ACL,
+ * which efct always lets in, without LUNs; generate_node_acls=0 for when
+ * efct honours it. Where the attribute files don't reach the TPG nothing
+ * is written and the driver defaults stay (demo_mode_login_only=1). A value
+ * that doesn't read back is reported, not fatal: status shows the state.
+ */
+static int efct_apply_tpg(const char *tpg, const struct fab_tpg_plan *plan)
+{
+	char	p[PATHLEN], v[16];
+	size_t	i;
+
+	(void)plan;
+	if (!efct_attrs_live(tpg)) {
+		fprintf(stderr, "%s: efct attributes unverifiable (attrib/session_deletion_wait doesn't read 1: a kernel without the attrib_to_tpg() fix?); not written, the driver defaults apply\n",
+			tpg_rel(tpg));
+		return 0;
+	}
+	for (i = 0; i < sizeof(efct_attrs) / sizeof(efct_attrs[0]); i++) {
+		if (mkpath(p, "%s/attrib/%s", tpg, efct_attrs[i][0]) ||
+		    cfs_write(p, efct_attrs[i][1]))
+			return -1;
+		if (cfs_read(p, v, sizeof(v)))
+			snprintf(v, sizeof(v), "nothing");
+		if (strcmp(v, efct_attrs[i][1]))
+			fprintf(stderr, "%s: efct attribute %s reads %s after writing %s\n",
+				tpg_rel(tpg), efct_attrs[i][0], v,
+				efct_attrs[i][1]);
+	}
+	return 0;
+}
+
+/*
+ * Write 1 only when enable reads 0, then wait for the port's link: the
+ * write's return covers efct_xport_control() failing, the link the port
+ * coming up
+ */
+static int efct_enable_tpg(const char *tpg)
+{
+	const struct timespec	tick = { 0, 100 * 1000 * 1000 };
+	char			p[PATHLEN], v[32], wwn[FAB_WWN_MAX], host[64];
+	time_t			deadline;
+
+	if (mkpath(p, "%s/enable", tpg) || cfs_read(p, v, sizeof(v)))
+		return -1;
+	if (!strcmp(v, "1"))
+		return 0;
+	if (strcmp(v, "0")) {
+		errno = EIO;
+		return -1;
+	}
+	if (cfs_write(p, "1"))
+		return -1;
+	if (fc_tpg_wwn(tpg, wwn) || fab_fc_host(wwn, host, sizeof(host)) ||
+	    mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root, host)) {
+		errno = ENODEV;
+		return -1;
+	}
+	deadline = now() + fab_link_wait;
+	while (cfs_read(p, v, sizeof(v)) || strcmp(v, "Online")) {
+		if (now() >= deadline) {
+			errno = ENOLINK;
+			return -1;
+		}
+		nanosleep(&tick, NULL);
+	}
+	return 0;
+}
+
+/* No session source (see above): unknown, so a dropped ACL is kept */
+static int efct_session_present(const char *tpg, const char *acl)
+{
+	(void)tpg;
+	(void)acl;
+	return -1;
+}
+
+/* efct has no FC-Tape support */
+static int efct_fc_tape(void)
+{
+	return 0;
+}
+
+/*
+ * At probe efct requests <model>.grp (efct_request_firmware_update()):
+ * LPE31004 for 10df:e307, LPE36000 for 10df:f407, unknown for any function
+ * bound with driver_override, and flashes it when its revision differs
+ */
+static int efct_status_warning(char *buf, size_t len)
+{
+	static const char *const models[] = { "unknown", "LPE31004", "LPE36000" };
+	char	p[PATHLEN];
+	size_t	i;
+
+	for (i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+		if (mkpath(p, "%s/%s.grp", fab_firmware_root, models[i]) ||
+		    access(p, F_OK))
+			continue;
+		snprintf(buf, len, "efct: %.400s exists: efct flashes it into each adapter it binds whose firmware revision differs; remove it unless that is wanted",
+			 p);
+		return 1;
+	}
+	return 0;
+}
+
+const struct fabric_ops fabric_efct = {
+	.name			= "efct",
+	.valid_wwn		= fc_valid_wwn,
+	.driver			= "efct",
+	.apply_tpg		= efct_apply_tpg,
+	.enable_tpg		= efct_enable_tpg,
+	.check_port		= efct_check_port,
+	.session_present	= efct_session_present,
+	.fence			= fab_fence_unmap,
+	.experimental		= 1,
+	.attr_state		= efct_attr_state,
+	.fc_tape		= efct_fc_tape,
+	.status_warning		= efct_status_warning,
 };

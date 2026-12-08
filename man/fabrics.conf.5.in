@@ -118,7 +118,7 @@ apart from the iSCSI records: one library can have an \fBiSCSI target\fR
 and an \fBFC target\fR record, and a file with only FC records needs no
 \fBiSCSI\fR record. Each port is exported by the FC fabric of the driver
 bound to its PCI function: \fBqla2xxx\fR (QLogic, through
-\fBtcm_qla2xxx\fR). \fBapply\fR reports a port no supported driver runs,
+\fBtcm_qla2xxx\fR) or \fBefct\fR (Emulex, experimental). \fBapply\fR reports a port no supported driver runs,
 or one that isn't ready as a target, as degraded and leaves it alone; see
 \fBFIBRE CHANNEL\fR in
 .BR mhvtl-fabrics (1)

@@ -2,6 +2,7 @@ usr/bin/mhvtl-fabrics
 usr/libexec/mhvtl/mhvtl_tcmu_handler
 usr/share/mhvtl/fabrics.conf.sample
 usr/share/mhvtl/qla2xxx-target.conf.sample
+usr/share/mhvtl/efct-target.rules.sample
 ${env:MHVTL_UNITDIR}/mhvtl-tcmu-handler.service
 ${env:MHVTL_UNITDIR}/mhvtl-fabrics.service
 usr/share/man/man1/mhvtl-fabrics.1

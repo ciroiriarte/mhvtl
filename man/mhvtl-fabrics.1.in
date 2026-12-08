@@ -99,7 +99,11 @@ is \fBnull\fR when no supported driver runs the port); its \fBhost\fR,
 (\fBnull\fR if it wouldn't); \fBfc_tape\fR; \fBexperimental\fR;
 the target's \fBrtpi\fR, \fBpresent\fR, \fBenabled\fR,
 \fBgenerate_node_acls\fR, \fBcache_dynamic_acls\fR and
-\fBdemo_mode_login_only\fR; \fBfence_stuck\fR (see \fBFIBRE CHANNEL\fR);
+\fBdemo_mode_login_only\fR; \fBdemo_attributes\fR, for \fBefct\fR
+whether those apply set read back: \fBverified\fR, \fBmismatch\fR, or
+\fBunverifiable\fR when the kernel's attribute files don't reach the
+target (\fBnull\fR for other fabrics); \fBfence_stuck\fR (see
+\fBFIBRE CHANNEL\fR);
 its \fBluns\fR as for iSCSI; and \fBacls\fR: each configured initiator,
 plus ACLs still there that the configuration dropped, with
 \fBconfigured\fR, \fBpresent\fR, \fBlogged_in\fR (\fBnull\fR when the
@@ -237,6 +241,47 @@ ACLs of initiators still logged in; \fBstatus\fR warns.
 .TP
 .B EL9 (5.14)
 No FC target modules are built.
+.PP
+\fBEmulex\fR (\fBefct\fR), experimental: \fBstatus\fR shows
+\fBexperimental\fR for its ports. \fBefct\fR claims only PCI IDs
+\fB10df:e307\fR and \fB10df:f407\fR; other functions of an
+LPe31000/LPe32000, which \fBlpfc\fR takes, need \fBdriver_override\fR set
+to \fBefct\fR, which is lost at reboot.
+\fI/usr/share/mhvtl/efct-target.rules.sample\fR is a \fBudev\fR(7) rule
+that sets it, with the commands to move a running port. Each function is
+one port, so one card can have \fBefct\fR and \fBlpfc\fR ports. At probe
+\fBefct\fR flashes \fI/lib/firmware/unknown.grp\fR (or
+\fILPE31004.grp\fR, \fILPE36000.grp\fR) into the adapter when its revision
+differs; \fBcheck\fR and \fBstatus\fR warn while such a file exists.
+.IP \(bu 2
+\fBefct\fR runs one target port group per port, and a second one takes the
+port from the first: a port with any TPG but \fBtpgt_1\fR is degraded and
+left alone.
+.IP \(bu
+An initiator without an ACL can always log in: \fBefct\fR ignores
+\fBgenerate_node_acls\fR. \fBdemo_mode_login_only=1\fR, the driver
+default, keeps it without LUNs (it sees only LIO's placeholder LUN 0).
+\fBapply\fR writes \fBdemo_mode_login_only=1\fR and
+\fBgenerate_node_acls=0\fR before it links a LUN, and reads them back.
+On kernels where \fBefct\fR's attribute files don't reach the target
+(\fBattrib/session_deletion_wait\fR, which this tool never writes and the
+driver sets to 1, doesn't read 1), writes would be lost, so nothing is
+written, the driver defaults stay, and \fBdemo_attributes\fR is
+\fBunverifiable\fR. A value that doesn't read back is reported, not fatal.
+.IP \(bu
+The port comes up when the target is enabled. \fBapply\fR writes
+\fBenable=1\fR only when it reads 0, then waits up to 10 seconds for the
+link to be \fBOnline\fR, because \fBefct\fR reads 1 even when bringing
+the port up failed. Once enabled, a link that isn't \fBOnline\fR degrades
+the port.
+.IP \(bu
+\fBefct\fR shows no session for an ACL, so \fBlogged_in\fR is
+\fBnull\fR and a dropped ACL is always kept (\fBacl_retained\fR
+\fBsession unknown\fR) once its LUNs are unmapped. \fBremove\fR never
+writes \fBenable=0\fR, which doesn't stop an \fBefct\fR target (the link
+bounces and initiators log back in): it unlinks every LUN, keeps the ACLs
+and exits 4. Remove them by hand once the initiators are gone.
+\fBefct\fR has no FC-Tape support.
 .PP
 Before each of these steps a marker \fBin progress:\fR is written to the
 state file and dropped when the step returns. A marker found later means a
