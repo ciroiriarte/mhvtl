@@ -2852,6 +2852,29 @@ void test_fence_session_present(void)
 	fc_teardown();
 }
 
+/* A session the fabric can't tell about: the ACL is kept without waiting */
+void test_fence_session_unknown(void)
+{
+	time_t t0;
+
+	fc_setup();
+	fc_two_initiators();
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	conf.fc_targets[0].n_initiators = 1;
+	fakefc_session = -1;
+	t0 = time(NULL);
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK_(time(NULL) - t0 < 5, "waited %ld s of %d",
+		    (long)(time(NULL) - t0), fab_fence_timeout);
+	TEST_CHECK(exists(ACLDIR(FC_I2) "%s%s", "", ""));
+	TEST_CHECK(!exists(ACLDIR(FC_I2) "/lun_0%s%s", "", ""));
+	TEST_CHECK_(strstr(status_all_text(), "\"logged_in\":null,\"acl_retained\":\"session unknown\"")
+		    != NULL, "status: %s", status_all_text());
+	fakefc_session = 0;
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
 void test_fence_reversal(void)
 {
 	char	*log = NULL;
@@ -3642,6 +3665,7 @@ TEST_LIST = {
 	{ "foreign_target_adopt", test_foreign_target_adopt },
 	{ "driver_swap", test_driver_swap },
 	{ "fence_session_present", test_fence_session_present },
+	{ "fence_session_unknown", test_fence_session_unknown },
 	{ "fence_reversal", test_fence_reversal },
 	{ "fence_revoke_one_library", test_fence_revoke_one_library },
 	{ "remove_live_session", test_remove_live_session },

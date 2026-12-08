@@ -776,16 +776,22 @@ static int fence_acl_luns(struct run *r, const char *tpg, const char *acl,
 	return 0;
 }
 
-/* Wait until no session of acl is seen, at most until deadline: 1 if so */
+/*
+ * Wait until no session of acl is seen, at most until deadline: 1 if so.
+ * A session the fabric can't tell about counts as up at once: waiting
+ * doesn't make it known (efct never can).
+ */
 static int session_gone(const struct fabric_ops *ops, const char *tpg,
 			const char *acl, time_t deadline)
 {
 	const struct timespec tick = { 0, 100 * 1000 * 1000 };
+	int s;
 
 	for (;;) {
-		if (!ops->session_present || !ops->session_present(tpg, acl))
+		s = ops->session_present ? ops->session_present(tpg, acl) : 0;
+		if (!s)
 			return 1;
-		if (now() >= deadline)
+		if (s < 0 || now() >= deadline)
 			return 0;
 		nanosleep(&tick, NULL);
 	}
