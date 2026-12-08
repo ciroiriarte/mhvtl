@@ -146,15 +146,64 @@ static int load(const char *conf_path, const char *dev_path,
 		n++;
 	}
 	conf->n_targets = n;
+	for (i = n = 0; i < conf->n_fc_targets; i++) {
+		if (!conf->fc_targets[i].n_initiators) {
+			if (!quiet)
+				fprintf(stderr,
+					"%s: FC target %ld lists no Initiator WWPN; not exported\n",
+					conf_path, conf->fc_targets[i].id);
+			continue;
+		}
+		if (n != i)
+			conf->fc_targets[n] = conf->fc_targets[i];
+		n++;
+	}
+	conf->n_fc_targets = n;
 	if (!quiet)
 		fab_conf_warn(conf, stderr, conf_path);
 	return 0;
 }
 
-static void print_plan(const struct fab_conf *conf)
+/* The FC part of the plan: per port, its TPG LUNs and each ACL's mappings */
+static int print_fc_plan(const struct fab_conf *conf)
+{
+	struct fab_tpgs	tpgs;
+	char		err[512];
+	int		i, j, k;
+
+	if (fab_compile_tpgs(conf, &tpgs, err, sizeof(err))) {
+		fprintf(stderr, "%s\n", err);
+		fab_free_tpgs(&tpgs);
+		return -1;
+	}
+	for (i = 0; i < tpgs.n; i++) {
+		const struct fab_tpg_plan *pl = tpgs.plan[i];
+
+		if (pl->kind != FAB_KIND_FC)
+			continue;
+		printf("fc port %s\n", pl->wwn_dir);
+		for (j = 0; j < pl->n_luns; j++)
+			printf("  lun %u -> core/user_0/%s\n", pl->luns[j].lun,
+			       pl->luns[j].backstore);
+		for (j = 0; j < pl->n_acls; j++) {
+			printf("  initiator %s:", pl->acls[j].name);
+			for (k = 0; k < pl->acls[j].n_maps; k++)
+				printf(" %u->%u", pl->acls[j].maps[k].mapped_lun,
+				       pl->acls[j].maps[k].tpg_lun);
+			printf("\n");
+		}
+	}
+	fab_free_tpgs(&tpgs);
+	return 0;
+}
+
+static int print_plan(const struct fab_conf *conf)
 {
 	int i, j;
 
+	/* An FC-only configuration has no portal */
+	if (conf->fc && !conf->iscsi)
+		return print_fc_plan(conf);
 	if (!conf->n_portals)
 		printf("portal 0.0.0.0:3260\n");
 	for (i = 0; i < conf->n_portals; i++)
@@ -184,6 +233,7 @@ static void print_plan(const struct fab_conf *conf)
 			       ", mutual CHAP" : "");
 		}
 	}
+	return conf->fc ? print_fc_plan(conf) : 0;
 }
 
 /* apply and remove from systemd and from mhvtl-control must not interleave */
@@ -277,10 +327,11 @@ int main(int argc, char *argv[])
 		return 1;
 
 	if (!strcmp(cmd, "check")) {
-		if (load(conf_path, dev_path, conf, 0))
+		if (load(conf_path, dev_path, conf, 0) || print_plan(conf))
 			ret = 1;
-		else
-			print_plan(conf);
+		/* FC mapping changes apply would make (#342) */
+		else if (conf->fc && fab_check_fc(stdout, conf) < 0)
+			ret = 1;
 	} else if (!strcmp(cmd, "apply")) {
 		/* The kernel module backend has no TCMU backstores to export */
 		env = getenv("MHVTL_BACKEND");

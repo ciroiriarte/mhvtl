@@ -25,7 +25,12 @@ in nor discover the target.
 .TP
 .B check
 Read both files and print the portals, allowed networks, targets, LUNs and
-initiators that \fBapply\fR would create. Touches nothing.
+initiators that \fBapply\fR would create. Touches nothing. For each FC port
+it prints the LUNs and each initiator's \fImapped\fB->\fITPG\fR LUN pairs,
+then the mappings \fBapply\fR would remove or renumber for initiators still
+configured and the persistent reservation registrations that would go with
+them (see \fBFIBRE CHANNEL\fR in
+.BR fabrics.conf (5)).
 .TP
 .B apply
 Create the targets, or bring existing ones in line with the files: LUNs,
@@ -65,6 +70,12 @@ exists, whether CHAP is set, and whether it is logged in. Secrets are never
 printed. With Allowed network, \fBallowed_networks\fR lists them and
 \fBfirewall_loaded\fR tells whether the table is loaded (\fBnull\fR when
 \fBnft\fR cannot tell).
+With FC records, a second line holds the FC object: \fBports\fR, each with
+its fabric (\fBnull\fR when no supported driver runs it), whether its
+target exists and is enabled, its LUNs, and per initiator whether its ACL
+exists, whether it is logged in and its \fBlun\fR/\fBtpg_lun\fR pairs;
+\fBstale\fR lists ports an earlier \fBapply\fR created that are no longer
+configured. A file with only FC records prints only that line.
 .SH OPTIONS
 .TP
 .BI \-c " file"

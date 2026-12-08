@@ -41,6 +41,8 @@
 #define FAB_MAX_FC_PORTS	16
 #define FAB_MAX_FC_TARGETS	32
 #define FAB_MAX_FC_FABRICS	4
+/* SAM flat space addressing: LUNs 0-16383 */
+#define FAB_MAX_MAPPED_LUN	16383
 
 /* ---- fabrics.conf ---- */
 
@@ -97,22 +99,27 @@ struct fab_fc_lun {
 	char		backstore[FAB_BS_MAX];	/* lib<ID> or tape<ID> */
 };
 
+/* "Initiator devices: <wwpn> <ID>...": that initiator gets only these */
+struct fab_fc_devices {
+	char		wwpn[FAB_WWN_MAX];
+	int		line;
+	int		n;
+	long		ids[FAB_MAX_LUNS];
+};
+
 /* An "FC target:" record: one library or standalone drive */
 struct fab_fc_target {
 	long		id;
 	int		line;
 	int		n_ports;	/* 0: every port of the FC record */
 	char		ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
+	int		port_lines[FAB_MAX_FC_PORTS];
 	unsigned	lun_base;
 	int		lun_base_line;	/* 0: no "LUN base" line */
 	int		n_initiators;
 	char		initiators[FAB_MAX_INITIATORS][FAB_WWN_MAX];
-	/* "Initiator devices": restricted[i] set, initiator i gets only
-	 * devices[i][0..n_devices[i]) */
-	int		restricted[FAB_MAX_INITIATORS];
-	int		devices_line[FAB_MAX_INITIATORS];
-	int		n_devices[FAB_MAX_INITIATORS];
-	long		devices[FAB_MAX_INITIATORS][FAB_MAX_LUNS];
+	int		n_devices;
+	struct fab_fc_devices devices[FAB_MAX_INITIATORS];
 	/* Filled by fab_plan() from device.conf */
 	int		is_library;
 	int		n_luns;
@@ -155,6 +162,13 @@ void fab_conf_warn(const struct fab_conf *conf, FILE *out, const char *path);
  */
 int fab_valid_iscsi_name(const char *s);
 
+/*
+ * An FC WWN given as xx:xx:xx:xx:xx:xx:xx:xx or 0x and 16 hex digits, in
+ * either case, into out (FAB_WWN_MAX bytes) lower case with colons, the
+ * form FC target drivers name configfs directories. 0, or -1.
+ */
+int fab_fc_wwn(const char *s, char *out);
+
 /* ---- device.conf ---- */
 
 struct fab_dev {
@@ -180,6 +194,12 @@ int fab_topology_parse(FILE *fp, struct fab_topology *topo,
  * There is no default base name: an IQN's naming authority must be a domain
  * its user owns (RFC 7143 section 4.2.7.4), which only the administrator
  * knows, so a target without "Target name:" needs "Base name:".
+ *
+ * An FC target gets its devices with TPG LUN = device.conf ID and mapped
+ * LUN = LUN base + 0 for the changer or + drive slot. Refused: a drive of a
+ * library, an Initiator devices ID that isn't the library or one of its
+ * drives or that names a standalone drive's, and two records giving one
+ * initiator the same mapped LUN on one port.
  */
 int fab_plan(struct fab_conf *conf, const struct fab_topology *topo,
 	     char *errbuf, size_t errlen);
@@ -341,6 +361,13 @@ int fab_remove(const struct fabric_ops *ops, const struct fab_conf *conf,
 	       char *errbuf, size_t errlen);
 void fab_status(FILE *out, const struct fabric_ops *ops,
 		const struct fab_conf *conf);
+/*
+ * For check: list on out each FC mapping apply would remove or renumber
+ * for an initiator still configured, and the persistent reservation
+ * registrations that would drop with them (apply refuses those without
+ * fab_force). 0, 1 when there are such registrations, -1 on error.
+ */
+int fab_check_fc(FILE *out, const struct fab_conf *conf);
 /* Every fabric: iSCSI as fab_remove() and fab_status(), plus FC ports */
 int fab_remove_all(const struct fab_conf *conf, char *errbuf, size_t errlen);
 void fab_status_all(FILE *out, const struct fab_conf *conf);

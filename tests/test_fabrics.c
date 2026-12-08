@@ -137,7 +137,7 @@ void test_parse_errors(void)
 	expect_error("iSCSI:\n Portl: 1.2.3.4\n", "typo in field");
 	expect_error("iSCSI:\niSCSI target: 10\n Initator name: iqn.2024-01.x:y\n",
 		     "typo in initiator field");
-	expect_error("FC:\n", "unknown record");
+	expect_error("SAS:\n", "unknown record");
 	expect_error("iSCSI:\n Portal: 1.2.3.4:0\n", "port 0");
 	expect_error("iSCSI:\n Portal: 1.2.3.4:70000\n", "port too large");
 	expect_error("iSCSI:\n Portal: host.example:3260\n", "host name portal");
@@ -1280,8 +1280,8 @@ static void swap_slots(void)
 	strcpy(conf.targets[0].luns[2].backstore, tmp);
 }
 
-/* fab_apply() with its stderr in out */
-static int apply_stderr(char *out, size_t len)
+/* fab_apply() (all: fab_apply_all()) with its stderr in out */
+static int run_stderr(int all, char *out, size_t len)
 {
 	char	p[512];
 	FILE	*fp;
@@ -1295,7 +1295,8 @@ static int apply_stderr(char *out, size_t len)
 	TEST_ASSERT(saved >= 0 && fd >= 0);
 	dup2(fd, 2);
 	close(fd);
-	r = fab_apply(&fabric_iscsi, &conf, err, sizeof(err));
+	r = all ? fab_apply_all(&conf, err, sizeof(err)) :
+		  fab_apply(&fabric_iscsi, &conf, err, sizeof(err));
 	fflush(stderr);
 	dup2(saved, 2);
 	close(saved);
@@ -1305,6 +1306,16 @@ static int apply_stderr(char *out, size_t len)
 	out[n] = '\0';
 	fclose(fp);
 	return r;
+}
+
+static int apply_stderr(char *out, size_t len)
+{
+	return run_stderr(0, out, len);
+}
+
+static int apply_all_stderr(char *out, size_t len)
+{
+	return run_stderr(1, out, len);
 }
 
 /* Apply CONF_TWO, and mark the mapped LUN groups to see them rebuilt */
@@ -2292,6 +2303,338 @@ void test_apply_all_mixed(void)
 	fc_teardown();
 }
 
+/* ---- FC records ---- */
+
+/* Libraries 10 and 20 with four drives each, standalone drive 50 */
+static const char DEVICE_CONF_FC[] =
+	"VERSION: 5\n"
+	"Library: 10 CHANNEL: 00 TARGET: 00 LUN: 00\n"
+	"Drive: 11 CHANNEL: 00 TARGET: 01 LUN: 00\n Library ID: 10 Slot: 01\n"
+	"Drive: 12 CHANNEL: 00 TARGET: 02 LUN: 00\n Library ID: 10 Slot: 02\n"
+	"Drive: 13 CHANNEL: 00 TARGET: 03 LUN: 00\n Library ID: 10 Slot: 03\n"
+	"Drive: 14 CHANNEL: 00 TARGET: 04 LUN: 00\n Library ID: 10 Slot: 04\n"
+	"Library: 20 CHANNEL: 00 TARGET: 05 LUN: 00\n"
+	"Drive: 21 CHANNEL: 00 TARGET: 06 LUN: 00\n Library ID: 20 Slot: 01\n"
+	"Drive: 22 CHANNEL: 00 TARGET: 07 LUN: 00\n Library ID: 20 Slot: 02\n"
+	"Drive: 23 CHANNEL: 00 TARGET: 08 LUN: 00\n Library ID: 20 Slot: 03\n"
+	"Drive: 24 CHANNEL: 00 TARGET: 09 LUN: 00\n Library ID: 20 Slot: 04\n"
+	"Drive: 50 CHANNEL: 00 TARGET: 10 LUN: 00\n";
+
+static int plan_fc_conf(const char *s, struct fab_conf *c)
+{
+	static struct fab_topology topo;
+	FILE *fp;
+
+	if (parse(s, c, err, sizeof(err)))
+		return -1;
+	fp = mem(DEVICE_CONF_FC);
+	TEST_ASSERT(fab_topology_parse(fp, &topo, err, sizeof(err)) == 0);
+	fclose(fp);
+	return fab_plan(c, &topo, err, sizeof(err));
+}
+
+/* The FC record of the shared-port tests: two ports, lib 10 and 20 */
+#define FC_HDR	"FC:\n Port: " FC_A "\n Port: 0x200134800D2051A9\n"
+
+void test_parse_fc(void)
+{
+	const char *s =
+		FC_HDR
+		"\n"
+		"FC target: 10   # library 10\n"
+		" Port: " FC_A "\n"
+		" Initiator WWPN: 21:00:00:24:FF:00:00:01\n"
+		" Initiator WWPN: " FC_I2 "\n"
+		" Initiator devices: 0x21000024ff000002 10 12\n"
+		"\n"
+		"FC target: 20\n"
+		" LUN base: 16\n"
+		" Initiator WWPN: " FC_I1 "\n";
+	const struct fab_fc_target *r;
+
+	TEST_ASSERT_(plan_fc_conf(s, &conf) == 0, "%s", err);
+	/* An FC-only file: no iSCSI record needed */
+	TEST_CHECK(conf.fc && !conf.iscsi && !conf.n_targets);
+	TEST_CHECK(conf.n_fc_ports == 2);
+	/* WWNs in configfs form whatever their spelling */
+	TEST_CHECK(!strcmp(conf.fc_ports[1], FC_B));
+	TEST_ASSERT(conf.n_fc_targets == 2);
+	r = &conf.fc_targets[0];
+	TEST_CHECK(r->id == 10 && r->n_ports == 1 && !strcmp(r->ports[0], FC_A));
+	TEST_CHECK(!strcmp(r->initiators[0], FC_I1));
+	TEST_CHECK(r->n_devices == 1 && !strcmp(r->devices[0].wwpn, FC_I2) &&
+		   r->devices[0].n == 2 && r->devices[0].ids[1] == 12);
+	TEST_CHECK(r->is_library && r->n_luns == 5);
+	TEST_CHECK(r->luns[0].id == 10 && r->luns[0].offset == 0 &&
+		   !strcmp(r->luns[0].backstore, "lib10"));
+	TEST_CHECK(r->luns[4].id == 14 && r->luns[4].offset == 4 &&
+		   !strcmp(r->luns[4].backstore, "tape14"));
+	r = &conf.fc_targets[1];
+	TEST_CHECK(r->id == 20 && r->n_ports == 0 && r->lun_base == 16);
+
+	/* One library in an iSCSI and an FC record */
+	TEST_ASSERT_(plan_fc_conf("iSCSI:\n Base name: " BASE "\n"
+				  "iSCSI target: 10\n Initiator name: " I1 "\n"
+				  FC_HDR "FC target: 10\n Initiator WWPN: " FC_I1
+				  "\n", &conf) == 0, "%s", err);
+	TEST_CHECK(conf.n_targets == 1 && conf.n_fc_targets == 1);
+	/* ... and a standalone drive */
+	TEST_ASSERT_(plan_fc_conf(FC_HDR "FC target: 50\n Initiator WWPN: "
+				  FC_I1 "\n", &conf) == 0, "%s", err);
+	TEST_CHECK(!conf.fc_targets[0].is_library &&
+		   conf.fc_targets[0].n_luns == 1 &&
+		   !strcmp(conf.fc_targets[0].luns[0].backstore, "tape50"));
+}
+
+/* s is refused at line, with want in the message */
+static void fc_refused(const char *s, int line, const char *want)
+{
+	char prefix[32] = "";
+	int  r = plan_fc_conf(s, &conf);
+
+	if (line)
+		snprintf(prefix, sizeof(prefix), "line %d: ", line);
+	TEST_CHECK_(r != 0 && !strncmp(err, prefix, strlen(prefix)) &&
+		    strstr(err, want), "%s at line %d", want, line);
+	TEST_MSG("error was: %s", r ? err : "(accepted)");
+}
+
+void test_parse_fc_errors(void)
+{
+	fc_refused(FC_HDR "FC target: 10\nFC target: 10\n", 5,
+		   "second FC target record for 10");
+	fc_refused("FC:\n Port: " FC_A "\n Port: 0x200134800d2051A8\n", 3,
+		   "port " FC_A " is listed twice");
+	fc_refused(FC_HDR "FC target: 10\n Port: " FC_A "\n Port: " FC_A "\n",
+		   6, "port " FC_A " is listed twice");
+	fc_refused("FC:\n Port: " FC_A "\nFC target: 10\n Port: " FC_B "\n", 4,
+		   "port " FC_B " is not listed in the FC record");
+	fc_refused("FC:\n Port: 20:01:34:80:0d:20:51\n", 2, "is not a WWN");
+	fc_refused("FC:\n Port: 0x2001348\n", 2, "is not a WWN");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: 21-00-00-24-ff-00-00-01\n",
+		   5, "initiator WWPN '21-00-00-24-ff-00-00-01' is not a WWN");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I1 "\n"
+		   " Initiator WWPN: " FC_I1 "\n", 6, "listed twice");
+	/* Reported once the record is read, at the Initiator devices line */
+	fc_refused(FC_HDR "FC target: 10\n Initiator devices: " FC_I2 " 10\n"
+		   " Initiator WWPN: " FC_I1 "\n", 5,
+		   "Initiator devices for " FC_I2 ", which has no Initiator WWPN line");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I2 "\n"
+		   " Initiator devices: " FC_I2 " 10\n"
+		   " Initiator devices: " FC_I2 " 12\n", 7,
+		   "second Initiator devices line for " FC_I2);
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I2 "\n"
+		   " Initiator devices: " FC_I2 "\n", 6, "at least one");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I2 "\n"
+		   " Initiator devices: " FC_I2 " ten\n", 6, "'ten'");
+	/* iSCSI fields, in either FC record */
+	fc_refused(FC_HDR "FC target: 10\n CHAP name: pbs\n", 5,
+		   "'chap name' is an iSCSI field");
+	fc_refused(FC_HDR "FC target: 10\n Demo mode: yes\n", 5,
+		   "'demo mode' is an iSCSI field");
+	fc_refused(FC_HDR "FC target: 10\n Allowed network: 192.0.2.0/24\n", 5,
+		   "'allowed network' is an iSCSI field");
+	fc_refused(FC_HDR "FC target: 10\n Target name: " W10 "\n", 5,
+		   "'target name' is an iSCSI field");
+	fc_refused(FC_HDR "FC target: 10\n Initiator CHAP secret: abcdefghijkl\n",
+		   5, "'initiator chap secret' is an iSCSI field");
+	fc_refused(FC_HDR " Allowed network: 192.0.2.0/24\n", 4,
+		   "'allowed network' is an iSCSI field");
+	fc_refused(FC_HDR " Base name: " BASE "\n", 4, "'base name' is an iSCSI field");
+	fc_refused(FC_HDR "FC target: 10\n Initiator nme: x\n", 5,
+		   "unknown FC target field 'initiator nme'");
+	fc_refused(FC_HDR "FC:\n", 4, "second FC record");
+	fc_refused("FC:\n", 1, "FC record lists no Port");
+	fc_refused("FC target: 10\n Initiator WWPN: " FC_I1 "\n", 0,
+		   "FC target records need an FC record");
+	fc_refused(FC_HDR "FC target: 10\n LUN base: 16\n LUN base: 32\n", 6,
+		   "second LUN base line (line 5)");
+	fc_refused(FC_HDR "FC target: 10\n LUN base: 16384\n", 5,
+		   "LUN base must be 0 to 16383");
+	fc_refused(FC_HDR "FC target: 10\n LUN base: 16382\n", 5,
+		   "LUN base 16382 puts LUN 2 above 16383");
+	/* iSCSI target records still need theirs */
+	fc_refused(FC_HDR "iSCSI target: 10\n Initiator name: " I1 "\n", 0,
+		   "iSCSI target records need an iSCSI record");
+
+	/* From fab_plan, at the record line */
+	fc_refused(FC_HDR "FC target: 99\n", 4, "no Library or Drive 99");
+	fc_refused(FC_HDR "FC target: 11\n", 4,
+		   "FC target 11: drive belongs to library 10; export the library");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I2 "\n"
+		   " Initiator devices: " FC_I2 " 10 21\n", 4,
+		   "lists 21, which is neither library 10 nor one of its drives");
+	fc_refused(FC_HDR "FC target: 50\n Initiator WWPN: " FC_I2 "\n"
+		   " Initiator devices: " FC_I2 " 50\n", 6,
+		   "standalone drive; Initiator devices is for libraries");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I1 "\n"
+		   "FC target: 20\n Initiator WWPN: " FC_I1 "\n", 6,
+		   "initiator " FC_I1 " would get mapped LUN 0 from it and from FC target 10 on port " FC_A "; give this record a LUN base");
+	fc_refused(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I1 "\n"
+		   "FC target: 20\n LUN base: 3\n Initiator WWPN: " FC_I1 "\n", 7,
+		   "LUN base 3 collides with FC target 10: initiator " FC_I1 " would get mapped LUN 3 from both");
+}
+
+void test_plan_fc_no_overlap(void)
+{
+	/* Different initiators, ports or devices don't overlap */
+	TEST_CHECK_(plan_fc_conf(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I1
+				 "\nFC target: 20\n Initiator WWPN: " FC_I2 "\n",
+				 &conf) == 0, "%s", err);
+	TEST_CHECK_(plan_fc_conf(FC_HDR "FC target: 10\n Port: " FC_A "\n"
+				 " Initiator WWPN: " FC_I1 "\nFC target: 20\n"
+				 " Port: " FC_B "\n Initiator WWPN: " FC_I1 "\n",
+				 &conf) == 0, "%s", err);
+	TEST_CHECK_(plan_fc_conf(FC_HDR "FC target: 10\n Initiator WWPN: " FC_I1
+				 "\n Initiator devices: " FC_I1 " 10 11\n"
+				 "FC target: 20\n LUN base: 2\n"
+				 " Initiator WWPN: " FC_I1 "\n", &conf) == 0,
+		    "%s", err);
+}
+
+/* fabrics.conf of the cfs_fake FC tests: one port, both libraries */
+#define FC_ONE	"FC:\n Port: " FC_A "\n"
+static const char CONF_FC_SHARED[] =
+	FC_ONE
+	"FC target: 10\n"
+	" Initiator WWPN: " FC_I1 "\n"
+	" Initiator WWPN: " FC_I2 "\n"
+	" Initiator devices: " FC_I2 " 10 12\n"
+	"FC target: 20\n"
+	" LUN base: 16\n"
+	" Initiator WWPN: " FC_I1 "\n";
+
+#define FCACL(init, lun)	"fakefc/%s/tpgt_1/acls/" init "/lun_" #lun "/lun%s"
+
+void test_apply_fc_lun_base(void)
+{
+	char		 p[1024];
+	unsigned	 k;
+
+	fc_setup();
+	TEST_ASSERT_(plan_fc_conf(CONF_FC_SHARED, &conf) == 0, "%s", err);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	for (k = 0; k <= 4; k++) {
+		char lun[16];
+
+		snprintf(p, sizeof(p), "fakefc/%%s/tpgt_1/acls/" FC_I1 "/lun_%u/lun%%s", k);
+		snprintf(lun, sizeof(lun), "lun_%u", 10 + k);
+		TEST_CHECK_(links_to(p, FC_A, "", lun), "lun_%u -> %s", k, lun);
+		snprintf(p, sizeof(p), "fakefc/%%s/tpgt_1/acls/" FC_I1 "/lun_%u/lun%%s", 16 + k);
+		snprintf(lun, sizeof(lun), "lun_%u", 20 + k);
+		TEST_CHECK_(links_to(p, FC_A, "", lun), "lun_%u -> %s", 16 + k, lun);
+		snprintf(p, sizeof(p), "fakefc/%%s/tpgt_1/lun/lun_%u/%s%u%%s",
+			 10 + k, k ? "tape" : "lib", 10 + k);
+		snprintf(lun, sizeof(lun), "%s%u", k ? "tape" : "lib", 10 + k);
+		TEST_CHECK_(links_to(p, FC_A, "", lun), "TPG lun_%u", 10 + k);
+	}
+	TEST_CHECK(!exists(FCACL(FC_I1, 5), FC_A, ""));
+	TEST_CHECK(!exists(FCACL(FC_I1, 21), FC_A, ""));
+	/* Initiator devices: the changer and drive 12 only, at 0 and 2 */
+	TEST_CHECK(links_to(FCACL(FC_I2, 0), FC_A, "", "lun_10"));
+	TEST_CHECK(links_to(FCACL(FC_I2, 2), FC_A, "", "lun_12"));
+	TEST_CHECK(!exists(FCACL(FC_I2, 1), FC_A, ""));
+	TEST_CHECK(!exists(FCACL(FC_I2, 3), FC_A, ""));
+	TEST_CHECK(!exists(FCACL(FC_I2, 16), FC_A, ""));
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+#define REG_FC1	REG("fakefc Node: " FC_I1)
+
+/* A LUN base change renumbers library 20's mappings: a #342 event */
+void test_check_fc_lun_base_change(void)
+{
+	static const char moved[] =
+		FC_ONE
+		"FC target: 10\n"
+		" Initiator WWPN: " FC_I1 "\n"
+		" Initiator WWPN: " FC_I2 "\n"
+		" Initiator devices: " FC_I2 " 10 12\n"
+		"FC target: 20\n"
+		" LUN base: 32\n"
+		" Initiator WWPN: " FC_I1 "\n";
+	char	*out = NULL, *ops = NULL, stderr_buf[2048];
+	size_t	 len = 0, olen = 0;
+	FILE	*fp;
+
+	fc_setup();
+	TEST_ASSERT_(plan_fc_conf(CONF_FC_SHARED, &conf) == 0, "%s", err);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	write_pr("tape22", REG_FC1);
+
+	/* Nothing changes: nothing listed */
+	fp = open_memstream(&out, &len);
+	TEST_CHECK(fab_check_fc(fp, &conf) == 0);
+	fclose(fp);
+	TEST_CHECK_(!strcmp(out, ""), "check: %s", out);
+	free(out);
+
+	TEST_ASSERT_(plan_fc_conf(moved, &conf) == 0, "%s", err);
+	fp = open_memstream(&out, &len);
+	TEST_CHECK(fab_check_fc(fp, &conf) == 1);
+	fclose(fp);
+	TEST_CHECK_(strstr(out, FC_A ": initiator " FC_I1
+			   " loses mapped LUN 18 (TPG LUN 22)\n") != NULL,
+		    "check: %s", out);
+	TEST_CHECK_(strstr(out, FC_A ": initiator " FC_I1
+			   " loses mapped LUN 16 (TPG LUN 20)\n") != NULL,
+		    "check: %s", out);
+	/* Library 10's mappings stay */
+	TEST_CHECK_(!strstr(out, "(TPG LUN 1"), "check: %s", out);
+	TEST_CHECK_(strstr(out, FC_A " LUN 22 would drop the persistent reservation registrations on backstore tape22 of: "
+			   REG_FC1 "\n") != NULL, "check: %s", out);
+	TEST_CHECK_(!strstr(out, "LUN 20 would drop"), "check: %s", out);
+	free(out);
+
+	/* apply refuses (exit 3) and changes nothing */
+	cfs_fake_log = open_memstream(&ops, &olen);
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == -2);
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+	TEST_CHECK_(strstr(err, "LUN 22 would drop the persistent reservation registrations on backstore tape22 of: " REG_FC1)
+		    != NULL, "error: %s", err);
+	TEST_CHECK_(!strcmp(ops, ""), "changed:\n%s", ops);
+	free(ops);
+	TEST_CHECK(links_to(FCACL(FC_I1, 18), FC_A, "", "lun_22"));
+
+	/* -f goes ahead, with the registrations as warnings: the mappings
+	 * move to 32 + slot */
+	fab_force = 1;
+	TEST_CHECK_(apply_all_stderr(stderr_buf, sizeof(stderr_buf)) == 0,
+		    "%s", err);
+	fab_force = 0;
+	TEST_CHECK_(strstr(stderr_buf, "warning: " FC_A " LUN 22: dropping these persistent reservation registrations on backstore tape22: "
+			   REG_FC1 "\n") != NULL, "stderr: %s", stderr_buf);
+	TEST_CHECK(links_to(FCACL(FC_I1, 34), FC_A, "", "lun_22"));
+	TEST_CHECK(!exists(FCACL(FC_I1, 18), FC_A, ""));
+	TEST_CHECK(links_to(FCACL(FC_I1, 2), FC_A, "", "lun_12"));
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+void test_warn_fc_no_lun0(void)
+{
+	char	*out = NULL;
+	size_t	 len = 0;
+	FILE	*fp;
+
+	TEST_ASSERT_(plan_fc_conf(FC_ONE "FC target: 10\n"
+				  " Initiator WWPN: " FC_I2 "\n"
+				  " Initiator devices: " FC_I2 " 11 12\n"
+				  "FC target: 20\n LUN base: 16\n"
+				  " Initiator WWPN: " FC_I1 "\n", &conf) == 0,
+		     "%s", err);
+	fp = open_memstream(&out, &len);
+	fab_conf_warn(&conf, fp, "f");
+	fclose(fp);
+	TEST_CHECK_(!strcmp(out,
+		"f: FC port " FC_A ": initiator " FC_I2 " has no LUN 0, so it sees LIO's virtual LUN 0 there\n"
+		"f: FC port " FC_A ": initiator " FC_I1 " has no LUN 0, so it sees LIO's virtual LUN 0 there\n"),
+		"warnings: %s", out);
+	free(out);
+}
+
 TEST_LIST = {
 	{ "parse_full", test_parse_full },
 	{ "parse_field_names_are_loose", test_parse_field_names_are_loose },
@@ -2344,5 +2687,11 @@ TEST_LIST = {
 	{ "apply_shared_port_drive_add", test_apply_shared_port_drive_add },
 	{ "apply_fc_port_state", test_apply_fc_port_state },
 	{ "apply_all_mixed", test_apply_all_mixed },
+	{ "parse_fc", test_parse_fc },
+	{ "parse_fc_errors", test_parse_fc_errors },
+	{ "plan_fc_no_overlap", test_plan_fc_no_overlap },
+	{ "apply_fc_lun_base", test_apply_fc_lun_base },
+	{ "check_fc_lun_base_change", test_check_fc_lun_base_change },
+	{ "warn_fc_no_lun0", test_warn_fc_no_lun0 },
 	{ NULL, NULL }
 };

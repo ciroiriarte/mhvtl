@@ -11,7 +11,8 @@ a record starts in column 1, its fields are indented \fBName: value\fR lines,
 and a \fB#\fR after a blank starts a comment. Field names ignore case.
 Unknown records and fields are errors.
 .PP
-Field names follow the iSCSI terms of RFC 7143.
+iSCSI field names follow the iSCSI terms of RFC 7143. FC records are
+described under \fBFIBRE CHANNEL\fR.
 .SH RECORDS
 .TP
 .B VERSION: 1
@@ -111,6 +112,77 @@ file is refused.
 Earlier versions accepted secrets shorter than 12 octets and a secret used
 as one record's CHAP secret and another's mutual CHAP secret; such files
 now fail. Run \fBmhvtl-fabrics check\fR before upgrading.
+.SH FIBRE CHANNEL
+FC records export libraries through HBA ports in target mode. They are kept
+apart from the iSCSI records: one library can have an \fBiSCSI target\fR
+and an \fBFC target\fR record, and a file with only FC records needs no
+\fBiSCSI\fR record. Each port is exported by the FC fabric of the driver
+bound to its PCI function. This version has no FC target driver yet:
+\fBcheck\fR validates FC records and prints their plan, and \fBapply\fR
+refuses a port no supported driver runs, before it changes anything.
+.PP
+WWNs are written \fBxx:xx:xx:xx:xx:xx:xx:xx\fR or \fB0x\fR and 16 hex
+digits, in either case, and used in lower case with colons, the form the
+FC target drivers give configfs directories and ACLs.
+.TP
+.B FC:
+The HBA ports
+.BR mhvtl-fabrics (1)
+may use. A port that isn't listed is never touched, even when it is in
+target mode.
+.RS
+.TP
+.BI "Port: " wwpn
+A port, by its WWPN (\fB/sys/class/fc_host/host\fIN\fB/port_name\fR),
+repeatable, at least one.
+.RE
+.TP
+.BI "FC target: " ID
+Exports the library (or standalone drive) with this ID in device.conf on
+every port of the \fBFC\fR record, or only on its own \fBPort\fR lines.
+A drive that belongs to a library is exported with its library. All records
+naming a port share that port's target: on it, each device has the LUN of
+its device.conf ID (\fBlun_10\fR for library 10, \fBlun_11\fR for drive
+11), so adding or removing a device never moves another. Each initiator
+sees the iSCSI layout: the changer on LUN 0 and each drive on the LUN of its
+Slot in device.conf, both plus \fBLUN base\fR.
+.RS
+.TP
+.BI "Port: " wwpn
+A port of the \fBFC\fR record to export this record on, repeatable.
+.TP
+.BI "Initiator WWPN: " wwpn
+Initiator port allowed in, repeatable, with access to the whole library on
+every port of the record. A record without one is not exported.
+.TP
+.BI "Initiator devices: " "wwpn ID" ...
+Restricts the initiator of that \fBInitiator WWPN\fR line to the listed
+devices: the library ID for the changer, drive IDs for drives. At most one
+per initiator; libraries only. LUNs keep their numbers, gaps included.
+.TP
+.BI "LUN base: " n
+Adds \fIn\fR to every LUN this record gives its initiators, 0 to 16383.
+Needed when one initiator would see two libraries through one port, which
+is refused otherwise: both changers would be LUN 0. Without the changer on
+LUN 0, an initiator sees LIO's virtual LUN 0 there, which \fBcheck\fR and
+\fBapply\fR warn about.
+.RE
+.PP
+iSCSI fields (\fBPortal\fR, \fBBase name\fR, \fBAllowed network\fR,
+\fBTarget name\fR, \fBInitiator name\fR, CHAP fields, \fBDemo mode\fR)
+are refused in FC records. Refused as well: a port listed twice, a target
+\fBPort\fR not in the \fBFC\fR record, an \fBFC target\fR without an
+\fBFC\fR record, a second \fBFC target\fR record for one ID, an
+\fBInitiator devices\fR line whose WWPN has no \fBInitiator WWPN\fR line
+in the record or that repeats one, an \fBInitiator devices\fR ID that is
+neither the library nor one of its drives, and two records giving one
+initiator the same LUN on one port.
+.PP
+Changing a mapping (a drive Slot, \fBLUN base\fR or \fBInitiator
+devices\fR) frees the persistent reservation registrations made through
+it. \fBcheck\fR lists the mappings \fBapply\fR would remove or renumber
+for initiators still configured, and the registrations that would go with
+them; \fBapply\fR then refuses (exit 3) unless run with \fB-f\fR.
 .SH SECURITY
 An initiator name is an identity, not a credential: any host can claim it.
 Without CHAP, a listed name gets full read and write access to the tapes,
@@ -170,7 +242,23 @@ iSCSI target: 10
  Initiator name: iqn.2024-01.com.example:pbs2
   Initiator CHAP name: pbs2
   Initiator CHAP secret: \fIanother such secret\fR
+
+FC:
+ Port: 20:01:34:80:0d:20:51:a8
+
+FC target: 10
+ Initiator WWPN: 10:00:00:90:fa:cc:8d:7d
+ Initiator WWPN: 10:00:00:90:fa:cc:8d:7e
+ Initiator devices: 10:00:00:90:fa:cc:8d:7e 10 12
+
+FC target: 20
+ LUN base: 16
+ Initiator WWPN: 10:00:00:90:fa:cc:8d:7d
 .fi
+.PP
+Initiator \fB...:7d\fR sees library 10 on LUN 0 and its drives on their
+slots, and library 20 from LUN 16; \fB...:7e\fR sees library 10's changer
+and drive 12 only.
 .SH SEE ALSO
 .BR mhvtl-fabrics (1),
 .BR device.conf (5),

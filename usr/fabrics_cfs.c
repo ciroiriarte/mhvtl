@@ -1709,7 +1709,7 @@ static const struct fabric_ops *fc_port_ops(const char *wwn, char *errbuf,
  * resolved to the fabric of its port. Fails when a port can't be resolved.
  */
 static struct run *make_runs(struct fab_tpgs *tpgs, int *n_runs,
-			     char *errbuf, size_t errlen)
+			     char *errbuf, size_t errlen, FILE *notes)
 {
 	struct run	*runs;
 	int		 n = 1, i, k;
@@ -1737,8 +1737,18 @@ static struct run *make_runs(struct fab_tpgs *tpgs, int *n_runs,
 
 		if (pl->kind == FAB_KIND_ISCSI)
 			pl->ops = &fabric_iscsi;
-		else if (!(pl->ops = fc_port_ops(pl->wwn_dir, errbuf, errlen)))
-			goto fail;
+		else if (!(pl->ops = fc_port_ops(pl->wwn_dir, errbuf, errlen))) {
+			if (!notes)
+				goto fail;
+			/* check: the fabric whose directory has the port */
+			for (k = 1; k < n && !pl->ops; k++)
+				if (target_exists(runs[k].ops, pl->wwn_dir))
+					pl->ops = runs[k].ops;
+			if (!pl->ops) {
+				fprintf(notes, "%s; not checked\n", errbuf);
+				continue;
+			}
+		}
 		for (k = 0; runs[k].ops != pl->ops; k++)
 			;
 		runs[k].plan[runs[k].n++] = pl;
@@ -1768,7 +1778,7 @@ int fab_apply_all(const struct fab_conf *conf, char *errbuf, size_t errlen)
 	int		 n_runs = 0, ret = -1;
 
 	if (!fab_compile_tpgs(conf, &tpgs, errbuf, errlen) &&
-	    (runs = make_runs(&tpgs, &n_runs, errbuf, errlen))) {
+	    (runs = make_runs(&tpgs, &n_runs, errbuf, errlen, NULL))) {
 		/* An FC-only configuration doesn't touch iSCSI unless an
 		 * earlier apply left something there (apply_run checks) */
 		ret = apply_runs(runs, n_runs, &tpgs, conf, errbuf, errlen);
@@ -1776,6 +1786,34 @@ int fab_apply_all(const struct fab_conf *conf, char *errbuf, size_t errlen)
 	}
 	fab_free_tpgs(&tpgs);
 	return ret;
+}
+
+int fab_check_fc(FILE *out, const struct fab_conf *conf)
+{
+	struct fab_tpgs	 tpgs;
+	struct run	*runs = NULL;
+	char		 err[4096];
+	int		 n_runs = 0, k, bad = 0, force = fab_force;
+
+	if (fab_compile_tpgs(conf, &tpgs, err, sizeof(err)) ||
+	    !(runs = make_runs(&tpgs, &n_runs, err, sizeof(err), out))) {
+		fprintf(out, "%s\n", err);
+		fab_free_tpgs(&tpgs);
+		return -1;
+	}
+	/* What apply would refuse, in err rather than as warnings */
+	fab_force = 0;
+	err[0] = '\0';
+	for (k = 1; k < n_runs; k++) {
+		state_read(runs[k].ops, &runs[k].o);
+		check_pr(&runs[k], err, sizeof(err), &bad, out);
+	}
+	fab_force = force;
+	if (bad)
+		fprintf(out, "%s\n", err);
+	free_runs(runs, n_runs);
+	fab_free_tpgs(&tpgs);
+	return bad;
 }
 
 int fab_remove_all(const struct fab_conf *conf, char *errbuf, size_t errlen)

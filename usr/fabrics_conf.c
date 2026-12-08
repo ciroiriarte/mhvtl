@@ -24,7 +24,7 @@
 
 #include "fabrics.h"
 
-enum record { REC_NONE, REC_ISCSI, REC_ISCSI_TARGET };
+enum record { REC_NONE, REC_ISCSI, REC_ISCSI_TARGET, REC_FC, REC_FC_TARGET };
 
 #define IQN_FORMAT	"iqn.YYYY-MM.reversed.domain[:suffix]"
 #define NAME_FORMAT	"in lower case: " IQN_FORMAT ", eui. and 16 hex digits, or naa. and 16 or 32 hex digits"
@@ -653,6 +653,37 @@ static void warn_shared(const struct fab_conf *conf, FILE *out,
 	}
 }
 
+/*
+ * An FC initiator without mapped LUN 0 on a port sees LIO's virtual LUN 0
+ * there (no device type), which backup applications haven't been tested
+ * with: a restricted list without the changer, or only LUN-based records
+ */
+static void warn_no_lun0(const struct fab_conf *conf, FILE *out,
+			 const char *path)
+{
+	struct fab_tpgs	tpgs;
+	char		err[256];
+	int		i, j, k, lun0;
+
+	if (fab_compile_tpgs(conf, &tpgs, err, sizeof(err))) {
+		fab_free_tpgs(&tpgs);
+		return;
+	}
+	for (i = 0; i < tpgs.n; i++)
+		for (j = 0; j < tpgs.plan[i]->n_acls; j++) {
+			const struct fab_acl_plan *a = &tpgs.plan[i]->acls[j];
+
+			if (tpgs.plan[i]->kind != FAB_KIND_FC)
+				continue;
+			for (k = lun0 = 0; k < a->n_maps; k++)
+				lun0 |= !a->maps[k].mapped_lun;
+			if (!lun0)
+				fprintf(out, "%s: FC port %s: initiator %s has no LUN 0, so it sees LIO's virtual LUN 0 there\n",
+					path, tpgs.plan[i]->wwn_dir, a->name);
+		}
+	fab_free_tpgs(&tpgs);
+}
+
 void fab_conf_warn(const struct fab_conf *conf, FILE *out, const char *path)
 {
 	int i, k;
@@ -706,6 +737,258 @@ void fab_conf_warn(const struct fab_conf *conf, FILE *out, const char *path)
 				"%s: no %s Allowed network; such connections to the portals are dropped unless local\n",
 				path, v4 && !has4 ? "IPv4" : "IPv6");
 	}
+
+	/* LIO answers LUN 0 itself when an ACL maps none (virtual LUN 0) */
+	if (conf->fc)
+		warn_no_lun0(conf, out, path);
+}
+
+/* ---- FC records ---- */
+
+#define WWN_FORMAT	"xx:xx:xx:xx:xx:xx:xx:xx or 0x and 16 hex digits"
+
+/*
+ * A WWN as "xx:xx:xx:xx:xx:xx:xx:xx" or "0x" and 16 hex digits, either case,
+ * into out in the form both FC target drivers name configfs directories:
+ * lower case with colons. 0, or -1.
+ */
+int fab_fc_wwn(const char *s, char *out)
+{
+	int i, k = 0, colons = !(s[0] == '0' && (s[1] == 'x' || s[1] == 'X'));
+
+	if (!colons)
+		s += 2;
+	if (strlen(s) != (colons ? 23u : 16u))
+		return -1;
+	for (i = 0; s[i]; i++) {
+		if (colons && i % 3 == 2) {
+			if (s[i] != ':')
+				return -1;
+			continue;
+		}
+		if (!isxdigit((unsigned char)s[i]))
+			return -1;
+		out[k++] = (char)tolower((unsigned char)s[i]);
+		if (!colons && i % 2 && i < 15)
+			out[k++] = ':';
+		else if (colons && i % 3 == 1 && i < 22)
+			out[k++] = ':';
+	}
+	out[k] = '\0';
+	return 0;
+}
+
+static int wwn_field(const char *value, char *out, const char *what, int line,
+		     char *errbuf, size_t errlen)
+{
+	if (!fab_fc_wwn(value, out))
+		return 0;
+	set_err(errbuf, errlen, line, "%s '%s' is not a WWN (" WWN_FORMAT ")",
+		what, value);
+	return -1;
+}
+
+/* iSCSI fields that have no FC meaning: refused by name in FC records */
+static int iscsi_only(const char *name, int line, char *errbuf, size_t errlen)
+{
+	static const char *fields[] = {
+		"portal", "base name", "allowed network", "target name",
+		"initiator name", "demo mode", "chap name", "chap secret",
+		"mutual chap name", "mutual chap secret",
+	};
+	const char	*field = name;
+	size_t		 i;
+
+	if (!strncmp(name, "initiator ", 10) && strcmp(name, "initiator name"))
+		field = name + 10;
+	for (i = 0; i < sizeof(fields) / sizeof(fields[0]); i++)
+		if (!strcmp(field, fields[i])) {
+			set_err(errbuf, errlen, line,
+				"'%s' is an iSCSI field; FC records don't take it",
+				name);
+			return -1;
+		}
+	return 0;
+}
+
+static int fc_field(struct fab_conf *conf, const char *name, char *value,
+		    int line, char *errbuf, size_t errlen)
+{
+	char	wwn[FAB_WWN_MAX];
+	int	i;
+
+	if (!strcmp(name, "port")) {
+		if (wwn_field(value, wwn, "port", line, errbuf, errlen))
+			return -1;
+		for (i = 0; i < conf->n_fc_ports; i++)
+			if (!strcmp(conf->fc_ports[i], wwn)) {
+				set_err(errbuf, errlen, line,
+					"port %s is listed twice", wwn);
+				return -1;
+			}
+		if (conf->n_fc_ports == FAB_MAX_FC_PORTS) {
+			set_err(errbuf, errlen, line, "more than %d FC ports",
+				FAB_MAX_FC_PORTS);
+			return -1;
+		}
+		strcpy(conf->fc_ports[conf->n_fc_ports++], wwn);
+		return 0;
+	}
+	if (iscsi_only(name, line, errbuf, errlen))
+		return -1;
+	set_err(errbuf, errlen, line, "unknown FC field '%s'", name);
+	return -1;
+}
+
+static int fc_target_field(struct fab_fc_target *r, const char *name,
+			   char *value, int line, char *errbuf, size_t errlen)
+{
+	char	wwn[FAB_WWN_MAX];
+	int	i;
+
+	if (!strcmp(name, "port")) {
+		if (wwn_field(value, wwn, "port", line, errbuf, errlen))
+			return -1;
+		for (i = 0; i < r->n_ports; i++)
+			if (!strcmp(r->ports[i], wwn)) {
+				set_err(errbuf, errlen, line,
+					"port %s is listed twice", wwn);
+				return -1;
+			}
+		if (r->n_ports == FAB_MAX_FC_PORTS) {
+			set_err(errbuf, errlen, line, "more than %d ports",
+				FAB_MAX_FC_PORTS);
+			return -1;
+		}
+		r->port_lines[r->n_ports] = line;
+		strcpy(r->ports[r->n_ports++], wwn);
+		return 0;
+	}
+	if (!strcmp(name, "initiator wwpn")) {
+		if (wwn_field(value, wwn, "initiator WWPN", line, errbuf, errlen))
+			return -1;
+		for (i = 0; i < r->n_initiators; i++)
+			if (!strcmp(r->initiators[i], wwn)) {
+				set_err(errbuf, errlen, line,
+					"initiator %s is listed twice", wwn);
+				return -1;
+			}
+		if (r->n_initiators == FAB_MAX_INITIATORS) {
+			set_err(errbuf, errlen, line, "more than %d initiators",
+				FAB_MAX_INITIATORS);
+			return -1;
+		}
+		strcpy(r->initiators[r->n_initiators++], wwn);
+		return 0;
+	}
+	if (!strcmp(name, "initiator devices")) {
+		struct fab_fc_devices	*d;
+		char			*tok, *save;
+
+		tok = strtok_r(value, " \t", &save);
+		if (wwn_field(tok, wwn, "initiator WWPN", line, errbuf, errlen))
+			return -1;
+		for (i = 0; i < r->n_devices; i++)
+			if (!strcmp(r->devices[i].wwpn, wwn)) {
+				set_err(errbuf, errlen, line,
+					"second Initiator devices line for %s (line %d)",
+					wwn, r->devices[i].line);
+				return -1;
+			}
+		if (r->n_devices == FAB_MAX_INITIATORS) {
+			set_err(errbuf, errlen, line,
+				"more than %d Initiator devices lines",
+				FAB_MAX_INITIATORS);
+			return -1;
+		}
+		d = &r->devices[r->n_devices];
+		memset(d, 0, sizeof(*d));
+		strcpy(d->wwpn, wwn);
+		d->line = line;
+		while ((tok = strtok_r(NULL, " \t", &save))) {
+			long id;
+
+			if (parse_id(tok, &id) < 0) {
+				set_err(errbuf, errlen, line,
+					"Initiator devices: '%s' is not a device.conf ID",
+					tok);
+				return -1;
+			}
+			for (i = 0; i < d->n; i++)
+				if (d->ids[i] == id) {
+					set_err(errbuf, errlen, line,
+						"Initiator devices: %ld is listed twice",
+						id);
+					return -1;
+				}
+			if (d->n == FAB_MAX_LUNS) {
+				set_err(errbuf, errlen, line,
+					"Initiator devices: more than %d devices",
+					FAB_MAX_LUNS);
+				return -1;
+			}
+			d->ids[d->n++] = id;
+		}
+		if (!d->n) {
+			set_err(errbuf, errlen, line,
+				"Initiator devices needs a WWPN and at least one device.conf ID");
+			return -1;
+		}
+		r->n_devices++;
+		return 0;
+	}
+	if (!strcmp(name, "lun base")) {
+		long base;
+
+		if (r->lun_base_line) {
+			set_err(errbuf, errlen, line,
+				"second LUN base line (line %d)", r->lun_base_line);
+			return -1;
+		}
+		/* SAM flat space addressing reaches LUN 16383 */
+		if (parse_id(value, &base) < 0 || base > FAB_MAX_MAPPED_LUN) {
+			set_err(errbuf, errlen, line,
+				"LUN base must be 0 to %d", FAB_MAX_MAPPED_LUN);
+			return -1;
+		}
+		r->lun_base = (unsigned)base;
+		r->lun_base_line = line;
+		return 0;
+	}
+	if (iscsi_only(name, line, errbuf, errlen))
+		return -1;
+	set_err(errbuf, errlen, line, "unknown FC target field '%s'", name);
+	return -1;
+}
+
+/* Checks of FC target r that need the whole record and the FC record */
+static int check_fc_target(const struct fab_conf *conf,
+			   const struct fab_fc_target *r,
+			   char *errbuf, size_t errlen)
+{
+	int i, k, found;
+
+	for (i = 0; i < r->n_devices; i++) {
+		for (k = found = 0; k < r->n_initiators; k++)
+			found |= !strcmp(r->initiators[k], r->devices[i].wwpn);
+		if (!found) {
+			set_err(errbuf, errlen, r->devices[i].line,
+				"FC target %ld: Initiator devices for %s, which has no Initiator WWPN line",
+				r->id, r->devices[i].wwpn);
+			return -1;
+		}
+	}
+	for (i = 0; i < r->n_ports; i++) {
+		for (k = found = 0; k < conf->n_fc_ports; k++)
+			found |= !strcmp(conf->fc_ports[k], r->ports[i]);
+		if (!found) {
+			set_err(errbuf, errlen, r->port_lines[i],
+				"FC target %ld: port %s is not listed in the FC record",
+				r->id, r->ports[i]);
+			return -1;
+		}
+	}
+	return 0;
 }
 
 int fab_conf_parse(FILE *fp, struct fab_conf *conf, char *errbuf, size_t errlen)
@@ -713,7 +996,8 @@ int fab_conf_parse(FILE *fp, struct fab_conf *conf, char *errbuf, size_t errlen)
 	char		 buf[1024], name[64], *value;
 	enum record	 rec = REC_NONE;
 	struct fab_target *t = NULL;
-	int		 line = 0, i, j;
+	struct fab_fc_target *r = NULL;
+	int		 line = 0, fc_line = 0, i, j;
 
 	memset(conf, 0, sizeof(*conf));
 
@@ -737,6 +1021,7 @@ int fab_conf_parse(FILE *fp, struct fab_conf *conf, char *errbuf, size_t errlen)
 
 		if (p == buf) {		/* column 1: a new record */
 			t = NULL;
+			r = NULL;
 			if (!strcmp(name, "version")) {
 				if (strcmp(value, "1")) {
 					set_err(errbuf, errlen, line,
@@ -775,6 +1060,39 @@ int fab_conf_parse(FILE *fp, struct fab_conf *conf, char *errbuf, size_t errlen)
 				t->id = id;
 				t->line = line;
 				rec = REC_ISCSI_TARGET;
+			} else if (!strcmp(name, "fc") && !*value) {
+				if (conf->fc) {
+					set_err(errbuf, errlen, line,
+						"second FC record");
+					return -1;
+				}
+				conf->fc = 1;
+				fc_line = line;
+				rec = REC_FC;
+			} else if (!strcmp(name, "fc target")) {
+				long id;
+
+				if (parse_id(value, &id) < 0) {
+					set_err(errbuf, errlen, line,
+						"FC target needs a device.conf Library or Drive ID");
+					return -1;
+				}
+				for (i = 0; i < conf->n_fc_targets; i++)
+					if (conf->fc_targets[i].id == id) {
+						set_err(errbuf, errlen, line,
+							"second FC target record for %ld", id);
+						return -1;
+					}
+				if (conf->n_fc_targets == FAB_MAX_FC_TARGETS) {
+					set_err(errbuf, errlen, line,
+						"more than %d FC targets",
+						FAB_MAX_FC_TARGETS);
+					return -1;
+				}
+				r = &conf->fc_targets[conf->n_fc_targets++];
+				r->id = id;
+				r->line = line;
+				rec = REC_FC_TARGET;
 			} else {
 				set_err(errbuf, errlen, line,
 					"unknown record '%s'", name);
@@ -794,6 +1112,18 @@ int fab_conf_parse(FILE *fp, struct fab_conf *conf, char *errbuf, size_t errlen)
 				return -1;
 			}
 			if (target_field(conf, t, name, value, line, errbuf, errlen))
+				return -1;
+			break;
+		case REC_FC:
+			if (fc_field(conf, name, value, line, errbuf, errlen))
+				return -1;
+			break;
+		case REC_FC_TARGET:
+			if (!*value) {
+				set_err(errbuf, errlen, line, "%s has no value", name);
+				return -1;
+			}
+			if (fc_target_field(r, name, value, line, errbuf, errlen))
 				return -1;
 			break;
 		default:
@@ -821,6 +1151,17 @@ int fab_conf_parse(FILE *fp, struct fab_conf *conf, char *errbuf, size_t errlen)
 		set_err(errbuf, errlen, 0, "iSCSI target records need an iSCSI record");
 		return -1;
 	}
+	if (conf->n_fc_targets && !conf->fc) {
+		set_err(errbuf, errlen, 0, "FC target records need an FC record");
+		return -1;
+	}
+	if (conf->fc && !conf->n_fc_ports) {
+		set_err(errbuf, errlen, fc_line, "FC record lists no Port");
+		return -1;
+	}
+	for (i = 0; i < conf->n_fc_targets; i++)
+		if (check_fc_target(conf, &conf->fc_targets[i], errbuf, errlen))
+			return -1;
 	return 0;
 }
 
@@ -925,6 +1266,151 @@ static int plan_luns(struct fab_target *t, const struct fab_dev *d,
 	return 0;
 }
 
+static int fc_add_lun(struct fab_fc_target *r, long id, unsigned offset,
+		      const char *prefix, char *errbuf, size_t errlen)
+{
+	int i;
+
+	for (i = 0; i < r->n_luns; i++)
+		if (r->luns[i].offset == offset) {
+			set_err(errbuf, errlen, r->line,
+				"FC target %ld: two devices on LUN %u (check the drive Slot values in device.conf)",
+				r->id, offset);
+			return -1;
+		}
+	if (r->n_luns == FAB_MAX_LUNS) {
+		set_err(errbuf, errlen, r->line, "FC target %ld: more than %d LUNs",
+			r->id, FAB_MAX_LUNS);
+		return -1;
+	}
+	if (r->lun_base + offset > FAB_MAX_MAPPED_LUN) {
+		set_err(errbuf, errlen, r->lun_base_line,
+			"FC target %ld: LUN base %u puts LUN %u above %d",
+			r->id, r->lun_base, offset, FAB_MAX_MAPPED_LUN);
+		return -1;
+	}
+	r->luns[r->n_luns].id = id;
+	r->luns[r->n_luns].offset = offset;
+	snprintf(r->luns[r->n_luns].backstore, FAB_BS_MAX, "%s%ld", prefix, id);
+	r->n_luns++;
+	return 0;
+}
+
+static const struct fab_fc_devices *fc_devices(const struct fab_fc_target *r,
+					       const char *wwpn);
+static int fc_wants(const struct fab_fc_target *r, const char *wwpn, long id);
+static int fc_on_port(const struct fab_fc_target *r, const char *port);
+
+/* The devices of FC target r, and its Initiator devices lists checked */
+static int plan_fc_target(struct fab_fc_target *r,
+			  const struct fab_topology *topo,
+			  char *errbuf, size_t errlen)
+{
+	const struct fab_dev	*d = find_dev(topo, r->id);
+	int			 i, j, k;
+
+	r->n_luns = 0;
+	if (!d) {
+		set_err(errbuf, errlen, r->line,
+			"FC target %ld: no Library or Drive %ld in device.conf",
+			r->id, r->id);
+		return -1;
+	}
+	if (!d->is_library && d->lib_id >= 0) {
+		set_err(errbuf, errlen, r->line,
+			"FC target %ld: drive belongs to library %ld; export the library",
+			r->id, d->lib_id);
+		return -1;
+	}
+	r->is_library = d->is_library;
+	if (!d->is_library) {
+		if (r->n_devices) {
+			set_err(errbuf, errlen, r->devices[0].line,
+				"FC target %ld is a standalone drive; Initiator devices is for libraries",
+				r->id);
+			return -1;
+		}
+		return fc_add_lun(r, d->id, 0, "tape", errbuf, errlen);
+	}
+	if (fc_add_lun(r, d->id, 0, "lib", errbuf, errlen))
+		return -1;
+	for (j = 0; j < topo->n; j++) {
+		const struct fab_dev *drv = &topo->devs[j];
+
+		if (drv->is_library || drv->lib_id != d->id)
+			continue;
+		if (drv->slot < 1) {
+			set_err(errbuf, errlen, 0,
+				"drive %ld in library %ld has no Slot",
+				drv->id, d->id);
+			return -1;
+		}
+		if (fc_add_lun(r, drv->id, (unsigned)drv->slot, "tape",
+			       errbuf, errlen))
+			return -1;
+	}
+	for (i = 0; i < r->n_devices; i++)
+		for (k = 0; k < r->devices[i].n; k++) {
+			long id = r->devices[i].ids[k];
+
+			for (j = 0; j < r->n_luns && r->luns[j].id != id; j++)
+				;
+			if (j == r->n_luns) {
+				set_err(errbuf, errlen, r->line,
+					"FC target %ld: Initiator devices of %s lists %ld, which is neither library %ld nor one of its drives",
+					r->id, r->devices[i].wwpn, id, r->id);
+				return -1;
+			}
+		}
+	return 0;
+}
+
+/*
+ * Whether r and an earlier record q give one initiator the same mapped LUN
+ * on a port they share: a library's changer at LUN 0 would hide the other's
+ */
+static int check_fc_overlap(const struct fab_conf *conf,
+			    const struct fab_fc_target *r,
+			    const struct fab_fc_target *q,
+			    char *errbuf, size_t errlen)
+{
+	int p, a, b, i, j;
+
+	for (p = 0; p < conf->n_fc_ports; p++) {
+		const char *port = conf->fc_ports[p];
+
+		if (!fc_on_port(r, port) || !fc_on_port(q, port))
+			continue;
+		for (a = 0; a < r->n_initiators; a++)
+		for (b = 0; b < q->n_initiators; b++) {
+			const char *init = r->initiators[a];
+
+			if (strcmp(init, q->initiators[b]))
+				continue;
+			for (i = 0; i < r->n_luns; i++)
+			for (j = 0; j < q->n_luns; j++) {
+				unsigned lun = r->lun_base + r->luns[i].offset;
+
+				if (lun != q->lun_base + q->luns[j].offset ||
+				    !fc_wants(r, init, r->luns[i].id) ||
+				    !fc_wants(q, init, q->luns[j].id))
+					continue;
+				if (r->lun_base_line)
+					set_err(errbuf, errlen, r->lun_base_line,
+						"FC target %ld: LUN base %u collides with FC target %ld: initiator %s would get mapped LUN %u from both on port %s",
+						r->id, r->lun_base, q->id, init,
+						lun, port);
+				else
+					set_err(errbuf, errlen, r->line,
+						"FC target %ld: initiator %s would get mapped LUN %u from it and from FC target %ld on port %s; give this record a LUN base",
+						r->id, init, lun, q->id, port);
+				return -1;
+			}
+		}
+	}
+	return 0;
+}
+
 int fab_plan(struct fab_conf *conf, const struct fab_topology *topo,
 	     char *errbuf, size_t errlen)
 {
@@ -976,6 +1462,15 @@ int fab_plan(struct fab_conf *conf, const struct fab_topology *topo,
 
 		if (plan_luns(t, d, topo, errbuf, errlen))
 			return -1;
+	}
+
+	for (i = 0; i < conf->n_fc_targets; i++) {
+		if (plan_fc_target(&conf->fc_targets[i], topo, errbuf, errlen))
+			return -1;
+		for (k = 0; k < i; k++)
+			if (check_fc_overlap(conf, &conf->fc_targets[i],
+					     &conf->fc_targets[k], errbuf, errlen))
+				return -1;
 	}
 	return 0;
 }
@@ -1121,14 +1616,28 @@ static int fc_on_port(const struct fab_fc_target *r, const char *port)
 	return !r->n_ports;
 }
 
-static int fc_wants(const struct fab_fc_target *r, int k, long id)
+/* The Initiator devices list of initiator wwpn in r, NULL: none */
+static const struct fab_fc_devices *fc_devices(const struct fab_fc_target *r,
+					       const char *wwpn)
 {
 	int i;
 
-	if (!r->restricted[k])
+	for (i = 0; i < r->n_devices; i++)
+		if (!strcmp(r->devices[i].wwpn, wwpn))
+			return &r->devices[i];
+	return NULL;
+}
+
+/* Whether initiator wwpn of r gets device id */
+static int fc_wants(const struct fab_fc_target *r, const char *wwpn, long id)
+{
+	const struct fab_fc_devices	*d = fc_devices(r, wwpn);
+	int				 i;
+
+	if (!d)
 		return 1;
-	for (i = 0; i < r->n_devices[k]; i++)
-		if (r->devices[k][i] == id)
+	for (i = 0; i < d->n; i++)
+		if (d->ids[i] == id)
 			return 1;
 	return 0;
 }
@@ -1157,7 +1666,7 @@ static int compile_fc_port(const struct fab_conf *conf, const char *port,
 			if (!a)
 				goto nomem;
 			for (j = 0; j < r->n_luns; j++)
-				if (fc_wants(r, k, r->luns[j].id) &&
+				if (fc_wants(r, r->initiators[k], r->luns[j].id) &&
 				    plan_map(pl, a, r->lun_base + r->luns[j].offset,
 					     (unsigned)r->luns[j].id, r->line,
 					     errbuf, errlen))
