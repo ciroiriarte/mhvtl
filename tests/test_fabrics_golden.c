@@ -412,8 +412,8 @@ static void run(const char *what, const char *text, const char *devconf,
 	dup2(fd, 2);
 	close(fd);
 	cfs_fake_log = open_memstream(&ops, &len);
-	r = remove ? fab_remove(&fabric_iscsi, &conf, err, sizeof(err)) :
-		     fab_apply(&fabric_iscsi, &conf, err, sizeof(err));
+	r = remove ? fab_remove_all(&conf, err, sizeof(err)) :
+		     fab_apply_all(&conf, err, sizeof(err));
 	fclose(cfs_fake_log);
 	cfs_fake_log = NULL;
 	fflush(stderr);
@@ -444,7 +444,7 @@ static void status(const char *what)
 {
 	step_begin(what);
 	fputs("-- status\n", out);
-	fab_status(out, &fabric_iscsi, &conf);
+	fab_status_all(out, &conf);
 }
 
 static void fixture_begin(void)
