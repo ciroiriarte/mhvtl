@@ -1,5 +1,5 @@
 [Unit]
-Description=mhvtl fabric export (iSCSI) of the TCMU devices
+Description=mhvtl fabric export (iSCSI, Fibre Channel) of the TCMU devices
 Documentation=man:mhvtl-fabrics(1) man:fabrics.conf(5)
 # After the daemons, which order themselves Before=mhvtl.target, so the
 # backstores exist; on stop this runs first, so initiators see the target
@@ -18,13 +18,20 @@ RemainAfterExit=yes
 Environment=MHVTL_BACKEND=mhvtl
 EnvironmentFile=-@CONF_PATH@/mhvtl.conf
 ExecStart=@BIN_PATH@/mhvtl-fabrics apply
+# Exit 4: applied, but an FC port is degraded (missing, offline, not in
+# target mode, or a target this tool doesn't own). The other ports serve,
+# so the unit stays up rather than run ExecStopPost and tear them down.
+SuccessExitStatus=4
 # reload applies an edited fabrics.conf without removing the targets first,
-# so sessions to targets it leaves unchanged survive (restart drops them all)
-ExecReload=@BIN_PATH@/mhvtl-fabrics apply
+# so sessions to targets it leaves unchanged survive (restart drops them
+# all). A degraded port (exit 4, logged) is no failed reload either.
+ExecReload=/bin/sh -c '@BIN_PATH@/mhvtl-fabrics apply; r=$$?; [ $$r = 4 ] && exit 0; exit $$r'
 # ExecStopPost also runs when apply fails, so a half-built target is removed,
 # except when apply refused (exit 3) to keep persistent reservations: remove
-# would drop them
-ExecStopPost=/bin/sh -c '[ "$$EXIT_STATUS" = 3 ] || exec @BIN_PATH@/mhvtl-fabrics remove'
+# would drop them. remove exits 4 when FC initiators still logged in keep
+# their empty ACLs; the backstores are unlinked all the same, so that is
+# no failure of the unit ("-").
+ExecStopPost=-/bin/sh -c '[ "$$EXIT_STATUS" = 3 ] || exec @BIN_PATH@/mhvtl-fabrics remove'
 # apply waits up to 3 s per LUN (at least 60 s) for the backstores; the start
 # timeout also bounds reload (systemd.service(5))
 TimeoutStartSec=300

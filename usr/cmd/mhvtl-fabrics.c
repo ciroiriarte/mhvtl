@@ -7,12 +7,14 @@
  * apply   create or update the targets (idempotent)
  * remove  remove every target this tool created
  * status  JSON status on stdout, for scripts and mhvtl-control
+ * adopt   take over the existing target of an FC port
  *
  * The backstores belong to mhvtl_tcmu_handler; this tool only links LUNs to
  * them. See mhvtl-fabrics(1) and fabrics.conf(5).
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,13 +31,21 @@
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [-c fabrics.conf] [-d device.conf] [-w seconds] [-f] check|apply|remove|status\n"
+		"Usage: %s [-c fabrics.conf] [-d device.conf] [-w seconds] [-f]\n"
+		"          [--fence-timeout seconds] [--force-clear wwpn acl]\n"
+		"          check|apply|remove|status|adopt wwpn\n"
 		"  -c FILE  fabric configuration (default " MHVTL_CONFIG_PATH "/fabrics.conf)\n"
 		"  -d FILE  device configuration (default " MHVTL_CONFIG_PATH "/device.conf)\n"
 		"  -w SECS  apply: wait this long for the TCMU backstores\n"
 		"           (default 3 s per LUN, at least 60)\n"
 		"  -f       apply: remove or move LUNs even if that drops\n"
-		"           persistent reservation registrations\n",
+		"           persistent reservation registrations\n"
+		"  --fence-timeout SECS\n"
+		"           FC: wait this long for an initiator's session to end\n"
+		"           before removing its fenced ACL (default 30)\n"
+		"  --force-clear WWPN ACL\n"
+		"           apply: drop the fence marker of this port and ACL\n"
+		"           (\"-\" for the port's TPG) and reconcile it again\n",
 		prog);
 }
 
@@ -265,10 +275,41 @@ int main(int argc, char *argv[])
 	char		 err[4096] = "";
 	const char	*cmd, *env;
 	struct fab_conf	*conf;
-	int		 opt, n, ret = 0, lock = -1;
+	int		 opt, n, ret = 0, lock = -1, nargs = 1;
+	static const struct option longopts[] = {
+		{ "fence-timeout", required_argument, NULL, 'T' },
+		{ "force-clear", required_argument, NULL, 'C' },
+		{ "help", no_argument, NULL, 'h' },
+		{ NULL, 0, NULL, 0 },
+	};
 
-	while ((opt = getopt(argc, argv, "c:d:w:fh")) != -1) {
+	while ((opt = getopt_long(argc, argv, "c:d:w:fh", longopts, NULL)) != -1) {
 		switch (opt) {
+		case 'T': {
+			char *end;
+			long w = strtol(optarg, &end, 10);
+
+			if (!*optarg || *end || w < 0 || w > 3600) {
+				fprintf(stderr, "--fence-timeout takes 0 to 3600 seconds\n");
+				return 1;
+			}
+			fab_fence_timeout = (int)w;
+			break;
+		}
+		case 'C':
+			/* Two values: the WWPN, then the ACL */
+			if (optind >= argc ||
+			    fab_fc_wwn(optarg, fab_force_clear_wwn) ||
+			    strlen(argv[optind]) >= sizeof(fab_force_clear_acl)) {
+				fprintf(stderr, "--force-clear takes a port WWPN and an ACL name\n");
+				return 1;
+			}
+			if (fab_fc_wwn(argv[optind], fab_force_clear_acl))
+				snprintf(fab_force_clear_acl,
+					 sizeof(fab_force_clear_acl), "%s",
+					 argv[optind]);
+			optind++;
+			break;
 		case 'c':
 			snprintf(conf_path, sizeof(conf_path), "%s", optarg);
 			break;
@@ -294,7 +335,9 @@ int main(int argc, char *argv[])
 			return opt == 'h' ? 0 : 1;
 		}
 	}
-	if (optind != argc - 1) {
+	if (optind < argc && !strcmp(argv[optind], "adopt"))
+		nargs = 2;
+	if (optind != argc - nargs) {
 		usage(argv[0]);
 		return 1;
 	}
@@ -341,7 +384,11 @@ int main(int argc, char *argv[])
 		} else if (load(conf_path, dev_path, conf, 0) ||
 			   (lock = lock_state()) < 0) {
 			ret = 1;
-		} else if ((n = fab_apply_all(conf, err, sizeof(err)))) {
+		} else if ((n = fab_apply_all(conf, err, sizeof(err))) > 0) {
+			/* Everything else applied; the unit counts 4 as success */
+			fprintf(stderr, "applied with degraded ports: %s\n", err);
+			ret = 4;
+		} else if (n) {
 			fprintf(stderr, "apply failed: %s\n", err);
 			/* mhvtl-fabrics.service then keeps the targets */
 			ret = n == -2 ? 3 : 1;
@@ -353,8 +400,20 @@ int main(int argc, char *argv[])
 			memset(conf, 0, sizeof(*conf));
 		if ((lock = lock_state()) < 0) {
 			ret = 1;
-		} else if (fab_remove_all(conf, err, sizeof(err))) {
+		} else if ((n = fab_remove_all(conf, err, sizeof(err))) > 0) {
+			/* Backstores unlinked; empty ACLs of live sessions kept */
+			fprintf(stderr, "removed, but kept: %s\n", err);
+			ret = 4;
+		} else if (n) {
 			fprintf(stderr, "remove failed: %s\n", err);
+			ret = 1;
+		}
+	} else if (!strcmp(cmd, "adopt")) {
+		if (load(conf_path, dev_path, conf, 1) ||
+		    (lock = lock_state()) < 0) {
+			ret = 1;
+		} else if (fab_adopt(conf, argv[optind + 1], err, sizeof(err))) {
+			fprintf(stderr, "adopt failed: %s\n", err);
 			ret = 1;
 		}
 	} else if (!strcmp(cmd, "status")) {

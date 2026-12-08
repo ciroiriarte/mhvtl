@@ -1922,12 +1922,15 @@ void test_state_owns_only_created_targets(void)
 	TEST_CHECK(!exists("fakefc/%s%s", FC_B, ""));
 	TEST_CHECK(access(state, F_OK) != 0);
 
-	/* A WWN directory that was there before apply is not recorded, and
-	 * remove leaves it */
+	/* A WWN directory that was there before apply is not recorded or
+	 * touched (degraded: not owned), and remove leaves it */
 	snprintf(p, sizeof(p), "%s/fakefc/" FC_B, cfs_root);
 	TEST_ASSERT(mkdir(p, 0755) == 0);
-	TEST_ASSERT_(fab_apply(&fabric_fakefc, &conf, err, sizeof(err)) == 0,
-		     "%s", err);
+	snprintf(p, sizeof(p), "%s/fakefc/" FC_B "/tpgt_1", cfs_root);
+	TEST_ASSERT(mkdir(p, 0755) == 0);
+	TEST_CHECK(fab_apply(&fabric_fakefc, &conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(strstr(err, FC_B ": not owned") != NULL, "error: %s", err);
+	TEST_CHECK(!exists("fakefc/%s/tpgt_1/lun%s", FC_B, ""));
 	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
 		    "state: %s", state_text());
 	TEST_CHECK_(fab_remove(&fabric_fakefc, &conf, err, sizeof(err)) == 0,
@@ -1943,11 +1946,43 @@ void test_state_owns_only_created_targets(void)
 #define FC_I1	"21:00:00:24:ff:00:00:01"
 #define FC_I2	"21:00:00:24:ff:00:00:02"
 
+/*
+ * The FC hooks of the fake fabric: a port listed in fakefc_down fails
+ * check_port, every initiator has a session while fakefc_session is set,
+ * and remove writes enable=0 while fakefc_disable is set
+ */
+static char fakefc_down[32];
+static int fakefc_session, fakefc_disable;
+
+static int fakefc_check_port(const char *wwn, char *reason, size_t len)
+{
+	if (strcmp(wwn, fakefc_down))
+		return 0;
+	snprintf(reason, len, "link down");
+	return -1;
+}
+
+static int fakefc_session_present(const char *tpg, const char *acl)
+{
+	(void)tpg;
+	(void)acl;
+	return fakefc_session;
+}
+
+static int fakefc_disable_on_remove(void)
+{
+	return fakefc_disable;
+}
+
 static const struct fabric_ops fabric_fakefc_pci = {
-	.name		= "fakefc",
-	.valid_wwn	= fakefc_valid_wwn,
-	.driver		= "fakefc_pci",
-	.apply_tpg	= fakefc_apply_tpg,
+	.name			= "fakefc",
+	.valid_wwn		= fakefc_valid_wwn,
+	.driver			= "fakefc_pci",
+	.apply_tpg		= fakefc_apply_tpg,
+	.check_port		= fakefc_check_port,
+	.session_present	= fakefc_session_present,
+	.fence			= fab_fence_unmap,
+	.disable_on_remove	= fakefc_disable_on_remove,
 };
 
 static void add_backstore(const char *bs)
@@ -2017,6 +2052,10 @@ static void fc_setup(void)
 
 static void fc_teardown(void)
 {
+	fakefc_down[0] = '\0';
+	fakefc_session = fakefc_disable = 0;
+	fab_fence_timeout = FAB_FENCE_TIMEOUT;
+	fab_force_clear_wwn[0] = fab_force_clear_acl[0] = '\0';
 	fab_fc_fabrics[0] = NULL;
 	snprintf(sysfs_root, sizeof(sysfs_root), "/sys");
 	fake_teardown();
@@ -2221,10 +2260,12 @@ void test_apply_fc_port_state(void)
 	fab_status_all(fp, &conf);
 	fclose(fp);
 	TEST_CHECK_(strstr(out, "{\"fabric\":\"fc\",\"ports\":[{\"port\":\"" FC_A
-			   "\",\"fabric\":\"fakefc\",\"present\":true,\"enabled\":true,")
+			   "\",\"fabric\":\"fakefc\",\"driver\":\"fakefc_pci\","
+			   "\"degraded_reason\":null,\"present\":true,\"enabled\":true,")
 		    != NULL, "status: %s", out);
 	TEST_CHECK_(strstr(out, "\"initiators\":[{\"name\":\"" FC_I1
-			   "\",\"present\":true,\"logged_in\":false,\"luns\":["
+			   "\",\"configured\":true,\"present\":true,\"logged_in\":false,"
+			   "\"acl_retained\":null,\"fence_stuck\":null,\"luns\":["
 			   "{\"lun\":0,\"tpg_lun\":10},{\"lun\":1,\"tpg_lun\":11},"
 			   "{\"lun\":2,\"tpg_lun\":12}]}]}],\"stale\":[]}\n")
 		    != NULL, "status: %s", out);
@@ -2253,19 +2294,23 @@ void test_apply_fc_port_state(void)
 	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
 	TEST_CHECK(access(state, F_OK) != 0);
 
-	/* A port no fc_host has, or one another driver runs: nothing done */
+	/* A port no fc_host has, or one another driver runs, is degraded
+	 * and left alone; the other port is applied */
 	snprintf(p, sizeof(p), "%s", FC_B);
 	fc_port(&conf, p);
 	conf.fc_targets[0].n_ports = 0;		/* every port of the record */
-	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) != 0);
-	TEST_CHECK_(strstr(err, "FC port " FC_B ": no FC host has this port name")
-		    != NULL, "error: %s", err);
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": no FC host has this port name"),
+		    "error: %s", err);
+	TEST_CHECK(exists("fakefc/%s/tpgt_1/lun/lun_10%s", FC_A, ""));
 	fake_fc_host("host6", FC_B, "lpfc");
-	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) != 0);
-	TEST_CHECK_(strstr(err, "FC port " FC_B " (host6): driver lpfc is not one mhvtl-fabrics exports")
-		    != NULL, "error: %s", err);
-	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
-	TEST_CHECK(access(state, F_OK) != 0);
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": host6: driver lpfc is not a target driver mhvtl-fabrics supports"),
+		    "error: %s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_B, ""));
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
 	fc_teardown();
 }
 
@@ -2635,6 +2680,346 @@ void test_warn_fc_no_lun0(void)
 	free(out);
 }
 
+/* ---- degraded ports, foreign targets, fences (fab_apply_all) ---- */
+
+/* fab_apply_all() with its configfs changes in *log (to free) */
+static int apply_logged(char **log)
+{
+	size_t	len = 0;
+	int	r;
+
+	cfs_fake_log = open_memstream(log, &len);
+	r = fab_apply_all(&conf, err, sizeof(err));
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+	return r;
+}
+
+static char *status_all_text(void)
+{
+	static char	*out;
+	size_t		 len = 0;
+	FILE		*fp;
+
+	free(out);
+	out = NULL;
+	fp = open_memstream(&out, &len);
+	fab_status_all(fp, &conf);
+	fclose(fp);
+	return out;
+}
+
+/* Library 10 for I1 and I2 on FC_A */
+static void fc_two_initiators(void)
+{
+	struct fab_fc_target *r = fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+
+	strcpy(r->initiators[r->n_initiators++], FC_I2);
+}
+
+void test_degraded_port(void)
+{
+	fc_setup();
+	fake_fc_host("host6", FC_B, "fakefc_pci");
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	conf.fc_targets[0].n_ports = 0;		/* both ports */
+	fc_port(&conf, FC_B);
+	strcpy(fakefc_down, FC_A);
+	/* Port A is left alone, port B applied: 1, exit 4 */
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_A ": link down"), "error: %s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(links_to(FCACL(FC_I1, 1), FC_B, "", "lun_11"));
+	TEST_CHECK_(strstr(status_all_text(), "{\"port\":\"" FC_A "\",\"fabric\":\"fakefc\",\"driver\":\"fakefc_pci\",\"degraded_reason\":\"link down\",\"present\":false")
+		    != NULL, "status: %s", status_all_text());
+	/* Any other failure still stops the run: exit 1 */
+	fakefc_fail_tpg = 1;
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == -1);
+	fakefc_fail_tpg = 0;
+	TEST_CHECK_(strstr(err, FC_B ": cannot set TPG attributes") != NULL,
+		    "error: %s", err);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+void test_foreign_target_adopt(void)
+{
+	char	p[1024], *log = NULL;
+	int	i;
+
+	fc_setup();
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	/* Made by hand: not this tool's */
+	snprintf(p, sizeof(p), "mkdir -p %s/fakefc/" FC_A "/tpgt_1/acls/" FC_I2,
+		 cfs_root);
+	TEST_ASSERT(system(p) == 0);
+	for (i = 0; i < 2; i++) {
+		TEST_CHECK(apply_logged(&log) == 1);
+		TEST_CHECK_(strstr(err, "FC port " FC_A ": not owned") != NULL,
+			    "error: %s", err);
+		TEST_CHECK_(!strstr(log, "fakefc/" FC_A), "wrote:\n%s", log);
+		free(log);
+		log = NULL;
+		TEST_CHECK_(!strcmp(state_text(), ""), "state: %s", state_text());
+	}
+	TEST_CHECK_(strstr(status_all_text(), "\"degraded_reason\":\"not owned: fakefc/" FC_A)
+		    != NULL, "status: %s", status_all_text());
+	TEST_CHECK(fab_adopt(&conf, "0x200134800D2051A9", err, sizeof(err)) != 0);
+	TEST_CHECK_(strstr(err, "not listed in the FC record") != NULL,
+		    "error: %s", err);
+	TEST_CHECK_(fab_adopt(&conf, FC_A, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+	/* Adopted: configured as planned, its stray ACL removed */
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(links_to(FCACL(FC_I1, 2), FC_A, "", "lun_12"));
+	TEST_CHECK(!exists("fakefc/%s/tpgt_1/acls/" FC_I2 "%s", FC_A, ""));
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+	fc_teardown();
+}
+
+void test_driver_swap(void)
+{
+	char p[1024];
+
+	fc_setup();
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(exists("fakefc/%s/tpgt_1%s", FC_A, ""));
+	/* The PCI function is rebound to an initiator driver */
+	snprintf(p, sizeof(p), "mkdir -p %s/sys/bus/pci/drivers/lpfc && "
+		 "ln -sfn ../../../bus/pci/drivers/lpfc %s/sys/devices/pci0000:00/0000:05:00.0/driver",
+		 root, root);
+	TEST_ASSERT(system(p) == 0);
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(strstr(err, "FC port " FC_A ": host5: driver lpfc is not a target driver")
+		    != NULL, "error: %s", err);
+	/* The old fabric's target for the port is a leftover: removed */
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK_(!strcmp(state_text(), ""), "state: %s", state_text());
+	fc_teardown();
+}
+
+#define ACLDIR(init)	"fakefc/" FC_A "/tpgt_1/acls/" init
+
+void test_fence_session_present(void)
+{
+	char	*log = NULL;
+
+	fc_setup();
+	fc_two_initiators();
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* I2 is revoked while it stays logged in */
+	conf.fc_targets[0].n_initiators = 1;
+	fakefc_session = 1;
+	fab_fence_timeout = 2;
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(strstr(log, "unlink " ACLDIR(FC_I2) "/lun_0/lun\n"
+			   "rmdir " ACLDIR(FC_I2) "/lun_0\n") &&
+		    strstr(log, "rmdir " ACLDIR(FC_I2) "/lun_2\n"),
+		    "mappings not unlinked:\n%s", log);
+	TEST_CHECK_(!strstr(log, "rmdir " ACLDIR(FC_I2) "\n"),
+		    "ACL removed:\n%s", log);
+	free(log);
+	log = NULL;
+	TEST_CHECK(exists(ACLDIR(FC_I2) "%s%s", "", ""));
+	TEST_CHECK_(strstr(status_all_text(), "{\"name\":\"" FC_I2 "\",\"configured\":false,\"present\":true,\"logged_in\":true,\"acl_retained\":\"session active\"")
+		    != NULL, "status: %s", status_all_text());
+	/* Logged out: the next apply removes it */
+	fakefc_session = 0;
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(strstr(log, "rmdir " ACLDIR(FC_I2) "\n") != NULL,
+		    "ACL kept:\n%s", log);
+	free(log);
+	TEST_CHECK(!exists(ACLDIR(FC_I2) "%s%s", "", ""));
+	TEST_CHECK(exists(ACLDIR(FC_I1) "/lun_2%s%s", "", ""));
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+void test_fence_reversal(void)
+{
+	char	*log = NULL;
+
+	fc_setup();
+	fc_two_initiators();
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	conf.fc_targets[0].n_initiators = 1;
+	fakefc_session = 1;
+	fab_fence_timeout = 0;
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists(ACLDIR(FC_I2) "/lun_0%s%s", "", ""));
+	/* Re-added: the retained ACL is reused, its mappings come back */
+	conf.fc_targets[0].n_initiators = 2;
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(!strstr(log, "mkdir " ACLDIR(FC_I2) "\n") &&
+		    !strstr(log, "rmdir "), "ACL not reused:\n%s", log);
+	TEST_CHECK_(strstr(log, "mkdir " ACLDIR(FC_I2) "/lun_0\n") != NULL,
+		    "mapping not recreated:\n%s", log);
+	free(log);
+	TEST_CHECK(links_to(FCACL(FC_I2, 1), FC_A, "", "lun_11"));
+	fakefc_session = 0;
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+void test_fence_revoke_one_library(void)
+{
+	char	*log = NULL;
+
+	fc_setup();
+	fc_lib(&conf, 10, 2, 0, FC_A, FC_I1);
+	fc_lib(&conf, 20, 2, 16, FC_A, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* Library 10 is revoked from I1, which keeps library 20 */
+	strcpy(conf.fc_targets[0].initiators[0], FC_I2);
+	fakefc_session = 1;
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(strstr(log, "rmdir " ACLDIR(FC_I1) "/lun_0\n") &&
+		    strstr(log, "rmdir " ACLDIR(FC_I1) "/lun_2\n"),
+		    "library 10 not unmapped:\n%s", log);
+	TEST_CHECK_(!strstr(log, "lun_16") && !strstr(log, "lun_17") &&
+		    !strstr(log, "rmdir " ACLDIR(FC_I1) "\n"),
+		    "library 20 or the ACL touched:\n%s", log);
+	free(log);
+	TEST_CHECK(links_to(FCACL(FC_I1, 16), FC_A, "", "lun_20"));
+	TEST_CHECK(links_to(FCACL(FC_I1, 18), FC_A, "", "lun_22"));
+	fakefc_session = 0;
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+/* remove with sessions up: backstores freed, empty ACLs kept */
+static void remove_live(int disable)
+{
+	char	*log = NULL, *enable, *last;
+	size_t	 len = 0;
+
+	fc_setup();
+	fc_two_initiators();
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	fakefc_session = 1;
+	fakefc_disable = disable;
+	fab_fence_timeout = 0;
+	cfs_fake_log = open_memstream(&log, &len);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 1);
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+	TEST_CHECK_(strstr(err, "kept the empty ACLs") != NULL, "error: %s", err);
+	TEST_CHECK_(strstr(log, "unlink " ACLDIR(FC_I2) "/lun_1/lun\n") &&
+		    strstr(log, "unlink fakefc/" FC_A "/tpgt_1/lun/lun_12/tape12\n") &&
+		    strstr(log, "rmdir fakefc/" FC_A "/tpgt_1/lun/lun_10\n"),
+		    "not unlinked:\n%s", log);
+	TEST_CHECK(!exists("fakefc/%s/tpgt_1/lun/lun_10%s", FC_A, ""));
+	TEST_CHECK(!exists(ACLDIR(FC_I1) "/lun_0%s%s", "", ""));
+	TEST_CHECK(exists(ACLDIR(FC_I1) "%s%s", "", ""));
+	TEST_CHECK(exists(ACLDIR(FC_I2) "%s%s", "", ""));
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+	enable = strstr(log, "write fakefc/" FC_A "/tpgt_1/enable 0\n");
+	last = strstr(log, "rmdir fakefc/" FC_A "/tpgt_1/lun/lun_12\n");
+	if (disable)
+		TEST_CHECK_(enable && last && enable > last,
+			    "enable=0 not after the LUN unlinks:\n%s", log);
+	else
+		TEST_CHECK_(!enable, "enable written:\n%s", log);
+	free(log);
+	/* Once logged out, the next remove finishes */
+	fakefc_session = 0;
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+	fc_teardown();
+}
+
+void test_remove_live_session(void)
+{
+	remove_live(1);
+	remove_live(0);
+}
+
+void test_fence_marker(void)
+{
+	char	*log = NULL, p[1024];
+
+	fc_setup();
+	fc_two_initiators();
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* An earlier run never came back from removing I2's ACL */
+	put_state("fakefc " FC_A "\nin progress: fakefc/" FC_A "/tpgt_1 "
+		  FC_I2 " rmdir\n");
+	conf.fc_targets[0].n_initiators = 1;
+	conf.fc_targets[0].luns[2].id = 13;	/* I1 changes too: drive 13 */
+	strcpy(conf.fc_targets[0].luns[2].backstore, "tape13");
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(!strstr(log, ACLDIR(FC_I2)), "wrote under I2:\n%s", log);
+	TEST_CHECK_(strstr(log, "symlink " ACLDIR(FC_I1) "/lun_2/lun") != NULL,
+		    "I1 not reconciled:\n%s", log);
+	free(log);
+	log = NULL;
+	TEST_CHECK_(strstr(status_all_text(), "{\"name\":\"" FC_I2 "\",\"configured\":false,\"present\":true,\"logged_in\":false,\"acl_retained\":\"pending\",\"fence_stuck\":\"rmdir\"")
+		    != NULL, "status: %s", status_all_text());
+	TEST_CHECK_(strstr(state_text(), "in progress: ") != NULL,
+		    "state: %s", state_text());
+
+	/* The step finished after all: the re-check drops the marker */
+	snprintf(p, sizeof(p), "rm -rf %s/" ACLDIR(FC_I2), cfs_root);
+	TEST_ASSERT(system(p) == 0);
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+
+	/* --force-clear drops it, and the ACL is fenced again */
+	conf.fc_targets[0].n_initiators = 2;
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	conf.fc_targets[0].n_initiators = 1;
+	put_state("fakefc " FC_A "\nin progress: fakefc/" FC_A "/tpgt_1 "
+		  FC_I2 " rmdir\n");
+	strcpy(fab_force_clear_wwn, FC_A);
+	strcpy(fab_force_clear_acl, FC_I2);
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists(ACLDIR(FC_I2) "%s%s", "", ""));
+	TEST_CHECK_(!strcmp(state_text(), "fakefc " FC_A "\n"),
+		    "state: %s", state_text());
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
+#define REG_FC2	REG("fakefc Node: " FC_I2)
+
+void test_exit_precedence(void)
+{
+	fc_setup();
+	fake_fc_host("host6", FC_B, "fakefc_pci");
+	fc_two_initiators();
+	fc_lib(&conf, 20, 2, 0, FC_B, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	write_pr("tape11", REG_FC2);
+	strcpy(fakefc_down, FC_B);
+	/* A PR-guard hit and a degraded port: refused (exit 3) */
+	conf.fc_targets[0].luns[1].offset = 3;	/* drive 11 moves to LUN 3 */
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == -2);
+	TEST_CHECK_(strstr(err, "would drop the persistent reservation registrations on backstore tape11")
+		    != NULL, "error: %s", err);
+	conf.fc_targets[0].luns[1].offset = 1;
+	/* A hard error and a degraded port: exit 1 */
+	fakefc_fail_tpg = 1;
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == -1);
+	fakefc_fail_tpg = 0;
+	/* Only a retained ACL: exit 0 */
+	fakefc_down[0] = '\0';
+	fakefc_session = 1;
+	fab_fence_timeout = 0;
+	conf.fc_targets[0].n_initiators = 1;
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(exists(ACLDIR(FC_I2) "%s%s", "", ""));
+	fakefc_session = 0;
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	fc_teardown();
+}
+
 TEST_LIST = {
 	{ "parse_full", test_parse_full },
 	{ "parse_field_names_are_loose", test_parse_field_names_are_loose },
@@ -2693,5 +3078,14 @@ TEST_LIST = {
 	{ "apply_fc_lun_base", test_apply_fc_lun_base },
 	{ "check_fc_lun_base_change", test_check_fc_lun_base_change },
 	{ "warn_fc_no_lun0", test_warn_fc_no_lun0 },
+	{ "degraded_port", test_degraded_port },
+	{ "foreign_target_adopt", test_foreign_target_adopt },
+	{ "driver_swap", test_driver_swap },
+	{ "fence_session_present", test_fence_session_present },
+	{ "fence_reversal", test_fence_reversal },
+	{ "fence_revoke_one_library", test_fence_revoke_one_library },
+	{ "remove_live_session", test_remove_live_session },
+	{ "fence_marker", test_fence_marker },
+	{ "exit_precedence", test_exit_precedence },
 	{ NULL, NULL }
 };

@@ -119,7 +119,9 @@ and an \fBFC target\fR record, and a file with only FC records needs no
 \fBiSCSI\fR record. Each port is exported by the FC fabric of the driver
 bound to its PCI function. This version has no FC target driver yet:
 \fBcheck\fR validates FC records and prints their plan, and \fBapply\fR
-refuses a port no supported driver runs, before it changes anything.
+reports a port no supported driver runs as degraded and leaves it alone
+(see
+.BR mhvtl-fabrics (1)).
 .PP
 WWNs are written \fBxx:xx:xx:xx:xx:xx:xx:xx\fR or \fB0x\fR and 16 hex
 digits, in either case, and used in lower case with colons, the form the

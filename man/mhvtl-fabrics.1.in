@@ -5,7 +5,7 @@ mhvtl-fabrics \- export mhvtl devices to remote initiators over iSCSI
 .B mhvtl-fabrics
 [\fB\-c\fR \fIfabrics.conf\fR] [\fB\-d\fR \fIdevice.conf\fR] [\fB\-w\fR \fIseconds\fR]
 [\fB\-f\fR]
-\fBcheck\fR|\fBapply\fR|\fBremove\fR|\fBstatus\fR
+\fBcheck\fR|\fBapply\fR|\fBremove\fR|\fBstatus\fR|\fBadopt\fR \fIwwpn\fR
 .SH DESCRIPTION
 With the TCMU backend, \fBmhvtl_tcmu_handler\fR creates a LIO user backstore
 for every library and drive (\fBcore/user_0/lib\fIID\fR and
@@ -60,7 +60,18 @@ logged in.
 .B remove
 Remove every target this tool created, then, if none was left behind, the
 nftables table. Run before the daemons stop, so initiators see the target
-leave instead of failing I/O.
+leave instead of failing I/O. For an FC target see \fBFIBRE CHANNEL\fR:
+the backstores are always freed, but the empty ACLs of initiators still
+logged in can be kept (exit 4).
+.TP
+.BI "adopt " wwpn
+Record the existing target of FC port \fIwwpn\fR (made by hand, or restored
+by \fBtarget.service\fR) as this tool's, so the next \fBapply\fR configures
+it and \fBremove\fR removes it. The port must be listed in the \fBFC\fR
+record of
+.BR fabrics.conf (5).
+Until then \fBapply\fR leaves it untouched and reports it degraded,
+\fBnot owned\fR.
 .TP
 .B status
 Print the state of each configured target as one JSON object: whether it
@@ -91,13 +102,23 @@ How long \fBapply\fR waits for the backstores, 0 to 3600. The default is
 .B \-f
 Let \fBapply\fR remove or move LUNs even when that drops persistent
 reservation registrations; see NOTES.
+.TP
+.BI \-\-fence\-timeout " seconds"
+How long to wait for an FC initiator's session to end before its fenced ACL
+is removed, 0 to 3600, default 30. See \fBFIBRE CHANNEL\fR.
+.TP
+.BI \-\-force\-clear " wwpn acl"
+For \fBapply\fR: drop the fence marker of FC port \fIwwpn\fR and ACL
+\fIacl\fR (\fB\-\fR for the port's target itself) and reconcile it again.
+Only once the step it names is known to have ended.
 .SH EXIT STATUS
 .TP
 .B 0
-Success.
+Success. For \fBapply\fR this includes ACLs kept because their FC
+initiator was still logged in (\fBacl_retained\fR in \fBstatus\fR).
 .TP
 .B 1
-Failure.
+Failure. \fBapply\fR stops at the first error.
 .TP
 .B 3
 \fBapply\fR refused, changing nothing, to keep persistent reservation
@@ -108,11 +129,51 @@ failed and the targets stay as they were until \fBmhvtl-fabrics \-f apply\fR
 or \fBremove\fR.
 Sessions through demo mode (dynamic) ACLs, which have no
 \fIacls/\fIinitiator\fR directory, are not checked.
+.TP
+.B 4
+\fBapply\fR: everything was applied except degraded FC ports, listed on
+stderr and in \fBstatus\fR as \fBdegraded_reason\fR: a port that is
+missing, unbound, offline or not in target mode, a port its driver
+doesn't export, a target this tool doesn't own (see \fBadopt\fR), or a
+target whose fence step never returned. \fBmhvtl-fabrics.service\fR
+counts it as success, so the other ports keep serving.
+\fBremove\fR: the backstores were unlinked, but FC targets with the empty
+ACLs of initiators still logged in were kept, and stay in the state file
+for the next \fBremove\fR or \fBapply\fR.
+.PP
+When several apply, \fBapply\fR exits with the first of 1, 3, 4.
+.SH FIBRE CHANNEL
+Each FC port is exported by the fabric of the driver bound to its PCI
+function. \fBapply\fR checks each port first; one that can't be used is
+reported degraded and left as it is while the others are applied (exit 4).
+A port whose function moved to another driver loses the target this tool
+made for it under the old driver.
+.PP
+\fBRevoking access\fR (an initiator or a library removed from a record)
+unlinks that initiator's mapped LUNs, which takes effect at once. Removing
+the ACL itself can block for as long as the initiator's session lasts, and
+everything else under \fIacls/\fR with it, so it is removed only once no
+session is seen, after waiting up to \fB\-\-fence\-timeout\fR. Otherwise the
+empty ACL stays: the initiator stays logged in with no LUNs, \fBstatus\fR
+shows \fBacl_retained\fR, and a later \fBapply\fR retries. Each unlink is
+logged on stderr with its duration.
+.PP
+\fBremove\fR unlinks every mapped LUN and every LUN of the target, so the
+backstores are free for the handler however the sessions go. Where the
+fabric can end sessions it then disables the target, removes the ACLs once
+their sessions are gone and then the target; otherwise ACLs of initiators
+still logged in are kept (exit 4).
+.PP
+Before each of these steps a marker \fBin progress:\fR is written to the
+state file and dropped when the step returns. A marker found later means a
+step never returned (a kernel hang): that ACL, or the whole target, is left
+alone and \fBstatus\fR shows \fBfence_stuck\fR, until a run finds the
+step done after all or \fB\-\-force\-clear\fR drops it.
 .SH FILES
 .TP
 .I /run/mhvtl/fabrics.state
 The targets created by the last \fBapply\fR, so \fBremove\fR finds them even
-after their record was deleted.
+after their record was deleted, and the fence markers.
 .SH NOTES
 \fBmhvtl-fabrics.service\fR runs \fBapply\fR after \fBmhvtl.target\fR is up
 and \fBremove\fR before it stops. It is also part of

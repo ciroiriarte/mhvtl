@@ -252,6 +252,14 @@ struct fab_tpg_plan {
 	struct fab_lun		 luns[FAB_MAX_TPG_LUNS];	/* lun = TPG LUN */
 	int			 n_acls;
 	struct fab_acl_plan	*acls;
+	/*
+	 * FC, filled at apply: a degraded plan is left as it is and the run
+	 * goes on (exit 4). driver_known: the port's driver could be read,
+	 * so an owned target of another fabric for it is a leftover.
+	 */
+	int			 degraded;
+	int			 driver_known;
+	char			 reason[256];
 };
 
 /* Plans are allocated: a shared FC plan can exceed FAB_MAX_LUNS */
@@ -306,7 +314,37 @@ struct fabric_ops {
 				     const struct fab_acl_plan *acl_plan);
 	/* Write the endpoints of tpg as a JSON array value */
 	void		(*status_endpoints)(FILE *out, const char *tpg);
+	/*
+	 * Whether the port wwn can be a target now: 0, or -1 with the reason
+	 * the port is degraded. Reads sysfs only, so check works offline.
+	 */
+	int		(*check_port)(const char *wwn, char *reason, size_t len);
+	/*
+	 * Whether initiator acl has a session on the TPG tpg (a path): 1, 0,
+	 * or -1 when that can't be told, which counts as a session.
+	 */
+	int		(*session_present)(const char *tpg, const char *acl);
+	/*
+	 * Unmap mapped LUNs mapped[0..n) of ACL acl in tpg: the fence that
+	 * revokes access without waiting for sessions. Set, a removed ACL
+	 * is fenced and its directory removed only once no session is seen,
+	 * and remove leaves ACLs with sessions; NULL: removed at once (iSCSI).
+	 */
+	int		(*fence)(const char *tpg, const char *acl,
+				 const unsigned *mapped, int n);
+	/*
+	 * remove: whether to write enable=0 to end the sessions before the
+	 * ACLs go. NULL: never.
+	 */
+	int		(*disable_on_remove)(void);
 };
+
+/*
+ * The usual fence: unlink each mapped LUN's link and remove its directory.
+ * The unlink disables the mapping in the kernel at once.
+ */
+int fab_fence_unmap(const char *tpg, const char *acl, const unsigned *mapped,
+		    int n);
 
 extern const struct fabric_ops fabric_iscsi;
 
@@ -349,6 +387,20 @@ extern int fab_force;
 extern char fab_state_path[512];
 
 /*
+ * Seconds to wait for an FC initiator's session to end before its fenced
+ * ACL is removed (FAB_FENCE_TIMEOUT); the ACL is kept when it doesn't.
+ */
+#define FAB_FENCE_TIMEOUT	30
+extern int fab_fence_timeout;
+
+/* apply: drop the fence marker of this port and ACL first ("" for none) */
+extern char fab_force_clear_wwn[FAB_WWN_MAX];
+extern char fab_force_clear_acl[FAB_NAME_MAX];
+
+/*
+ * fab_apply_all() returns 1 when it applied everything but degraded FC
+ * ports (port not usable, or a TPG this tool doesn't own), listed in errbuf.
+ *
  * fab_apply() applies conf's iSCSI target records through ops;
  * fab_apply_all() applies every TPG plan, each through its fabric, under one
  * persistent reservation check. 0, -1 on failure, -2 when refused (see
@@ -369,7 +421,14 @@ void fab_status(FILE *out, const struct fabric_ops *ops,
  */
 int fab_check_fc(FILE *out, const struct fab_conf *conf);
 /* Every fabric: iSCSI as fab_remove() and fab_status(), plus FC ports */
+/*
+ * 0, -1 on failure, 1 when FC targets were kept with empty ACLs of
+ * initiators still logged in (their backstores are unlinked)
+ */
 int fab_remove_all(const struct fab_conf *conf, char *errbuf, size_t errlen);
+/* Record the existing target of FC port wwpn as this tool's */
+int fab_adopt(const struct fab_conf *conf, const char *wwpn, char *errbuf,
+	      size_t errlen);
 void fab_status_all(FILE *out, const struct fab_conf *conf);
 
 /* ---- nftables source address filter (usr/fabrics_nft.c) ---- */
