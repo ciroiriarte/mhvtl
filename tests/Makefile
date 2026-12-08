@@ -62,6 +62,8 @@ SCRIPT_TESTS = check_make_vtl_media.sh
 SCRIPT_TESTS += make_vtl_media_home.sh
 SCRIPT_TESTS += test_edit_tape_worm.sh
 SCRIPT_TESTS += generator/run.sh
+# mhvtl-fabrics status against fabrics-status.schema.json (needs python3)
+SCRIPT_TESTS += test_fabrics_status_schema.sh
 
 # Raw block-device tests. They need a cartridge formatted on a loop device,
 # so "make test" only builds them; "make raw" runs them through

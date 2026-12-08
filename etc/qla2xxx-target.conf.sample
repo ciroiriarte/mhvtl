@@ -1,0 +1,17 @@
+# QLogic HBA ports as FC targets for mhvtl-fabrics (fabrics.conf(5),
+# mhvtl-fabrics(1) FIBRE CHANNEL). Copy to /etc/modprobe.d/qla2xxx-target.conf.
+#
+# qla2xxx loads from the initrd, so rebuild it and reboot afterwards:
+#   Debian, Ubuntu, Proxmox VE:  update-initramfs -u
+#   RHEL, Rocky, openSUSE:       dracut -f
+#
+# Every port of every QLogic HBA becomes a target. To keep some ports as
+# initiators, use qlini_mode=dual instead and write "disabled" to
+# /sys/class/scsi_host/hostN/qlini_mode of each target port before
+# mhvtl-fabrics apply runs; mhvtl-fabrics refuses the other modes.
+options qla2xxx qlini_mode=disabled
+
+# FC-Tape (PRLI Retry bit, SRR handling) on the target side, Linux 6.19 and
+# later, firmware 9.09 or later on 27xx/28xx adapters. Changing it needs
+# tcm_qla2xxx and qla2xxx reloaded.
+#options qla2xxx ql2xtgt_tape_enable=1

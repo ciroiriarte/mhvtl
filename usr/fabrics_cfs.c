@@ -34,6 +34,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,8 +47,11 @@ int fab_wait_seconds = -1;
 int fab_force;
 char fab_state_path[512] = "/run/mhvtl/fabrics.state";
 char sysfs_root[512] = "/sys";
-/* Filled in as FC fabrics are added */
-const struct fabric_ops *fab_fc_fabrics[FAB_MAX_FC_FABRICS + 1];
+char fab_debugfs_root[512] = "/sys/kernel/debug";
+char fab_kernel_release[64];
+const struct fabric_ops *fab_fc_fabrics[FAB_MAX_FC_FABRICS + 1] = {
+	&fabric_qla2xxx,
+};
 int fab_fence_timeout = FAB_FENCE_TIMEOUT;
 char fab_force_clear_wwn[FAB_WWN_MAX];
 char fab_force_clear_acl[FAB_NAME_MAX];
@@ -2088,10 +2092,7 @@ out:
 	return ret;
 }
 
-/*
- * The fc_host of port wwn: its name ("host7") in host, 0, or -1 when no
- * fc_host has that port_name ("0x" and 16 hex digits)
- */
+/* sysfs port_name is "0x" and 16 hex digits */
 int fab_fc_host(const char *wwn, char *host, size_t len)
 {
 	char		 p[PATHLEN], v[64], name[FAB_WWN_MAX];
@@ -2459,15 +2460,14 @@ static void status_target(FILE *out, const struct fabric_ops *ops,
 	fputs("]}", out);
 }
 
-void fab_status(FILE *out, const struct fabric_ops *ops,
-		const struct fab_conf *conf)
+/* The iSCSI members of a status object: targets, stale, the firewall */
+static void status_iscsi(FILE *out, const struct fabric_ops *ops,
+			 const struct fab_conf *conf)
 {
 	struct owned	o;
 	int		i, n = 0, fw;
 
-	fprintf(out, "{\"fabric\":");
-	json_str(out, ops->name);
-	fputs(",\"targets\":[", out);
+	fputs("\"targets\":[", out);
 	for (i = 0; i < conf->n_targets; i++) {
 		fputs(i ? "," : "", out);
 		status_target(out, ops, &conf->targets[i]);
@@ -2498,6 +2498,15 @@ void fab_status(FILE *out, const struct fabric_ops *ops,
 		fprintf(out, "],\"firewall_loaded\":%s",
 			fw > 0 ? "true" : fw ? "null" : "false");
 	}
+}
+
+void fab_status(FILE *out, const struct fabric_ops *ops,
+		const struct fab_conf *conf)
+{
+	fprintf(out, "{\"fabric\":");
+	json_str(out, ops->name);
+	fputc(',', out);
+	status_iscsi(out, ops, conf);
 	fputs("}\n", out);
 }
 
@@ -2505,6 +2514,44 @@ void fab_status(FILE *out, const struct fabric_ops *ops,
 static const char *json_tri(int v)
 {
 	return v < 0 ? "null" : json_bool(v);
+}
+
+/* A JSON string, or null for NULL or "" */
+static void json_str_null(FILE *out, const char *s)
+{
+	if (s && s[0])
+		json_str(out, s);
+	else
+		fputs("null", out);
+}
+
+/* The file dir/rel as a JSON string, null when it can't be read */
+static void json_file_str(FILE *out, const char *dir, const char *rel)
+{
+	char p[PATHLEN], v[256];
+
+	if (!dir[0] || mkpath(p, "%s/%s", dir, rel) || cfs_read(p, v, sizeof(v)))
+		fputs("null", out);
+	else
+		json_str(out, v);
+}
+
+/* The file dir/rel as a JSON number ("0x1" too), null when unreadable */
+static void json_file_num(FILE *out, const char *dir, const char *rel)
+{
+	char	 p[PATHLEN], v[64], *end;
+	long	 n;
+
+	if (!dir[0] || mkpath(p, "%s/%s", dir, rel) || cfs_read(p, v, sizeof(v)))
+		goto null;
+	errno = 0;
+	n = strtol(v, &end, 0);
+	if (errno || end == v || *end)
+		goto null;
+	fprintf(out, "%ld", n);
+	return;
+null:
+	fputs("null", out);
 }
 
 /* The fence marker step of tpg and acl as a JSON value */
@@ -2545,9 +2592,9 @@ static void status_fc_acl(FILE *out, const struct fabric_ops *ops,
 		fputs("null", out);
 	fputs(",\"fence_stuck\":", out);
 	status_stuck(out, o, tpg, name);
-	fputs(",\"luns\":[", out);
+	fputs(",\"mapped_luns\":[", out);
 	for (j = 0; a && j < a->n_maps; j++)
-		fprintf(out, "%s{\"lun\":%u,\"tpg_lun\":%u}", j ? "," : "",
+		fprintf(out, "%s{\"mapped_lun\":%u,\"tpg_lun\":%u}", j ? "," : "",
 			a->maps[j].mapped_lun, a->maps[j].tpg_lun);
 	fputs("]}", out);
 }
@@ -2562,6 +2609,7 @@ static void status_port(FILE *out, const struct fab_tpg_plan *pl,
 {
 	const struct fabric_ops	*ops = pl->ops;
 	char			 tpg[PATHLEN] = "", p[PATHLEN], v[16];
+	char			 host[64] = "", fch[PATHLEN] = "";
 	DIR			*d;
 	struct dirent		*e;
 	int			 i, n, present = 0, enabled = 0;
@@ -2571,26 +2619,36 @@ static void status_port(FILE *out, const struct fab_tpg_plan *pl,
 		present = is_dir(tpg);
 	if (present && !mkpath(p, "%s/enable", tpg) && !cfs_read(p, v, sizeof(v)))
 		enabled = !strcmp(v, "1");
+	if (!fab_fc_host(pl->wwn_dir, host, sizeof(host)) &&
+	    mkpath(fch, "%s/class/fc_host/%s", sysfs_root, host))
+		fch[0] = '\0';
 
-	fputs("{\"port\":", out);
+	fputs("{\"wwpn\":", out);
 	json_str(out, pl->wwn_dir);
 	fputs(",\"fabric\":", out);
-	if (ops)
-		json_str(out, ops->name);
-	else
-		fputs("null", out);
+	json_str_null(out, ops ? ops->name : NULL);
 	fputs(",\"driver\":", out);
-	if (driver[0])
-		json_str(out, driver);
-	else
-		fputs("null", out);
+	json_str_null(out, driver);
+	fputs(",\"host\":", out);
+	json_str_null(out, host);
+	fputs(",\"link_state\":", out);
+	json_file_str(out, fch, "port_state");
+	fputs(",\"speed\":", out);
+	json_file_str(out, fch, "speed");
 	fputs(",\"degraded_reason\":", out);
-	if (pl->degraded)
-		json_str(out, pl->reason);
-	else
-		fputs("null", out);
-	fprintf(out, ",\"present\":%s,\"enabled\":%s,\"fence_stuck\":",
+	json_str_null(out, pl->degraded ? pl->reason : NULL);
+	fprintf(out, ",\"fc_tape\":%s,\"experimental\":%s,\"rtpi\":",
+		json_tri(ops && ops->fc_tape ? ops->fc_tape() : -1),
+		json_bool(ops && ops->experimental));
+	json_file_num(out, present ? tpg : "", "rtpi");
+	fprintf(out, ",\"present\":%s,\"enabled\":%s,\"generate_node_acls\":",
 		json_bool(present), json_bool(enabled));
+	json_file_num(out, present ? tpg : "", "attrib/generate_node_acls");
+	fputs(",\"cache_dynamic_acls\":", out);
+	json_file_num(out, present ? tpg : "", "attrib/cache_dynamic_acls");
+	fputs(",\"demo_mode_login_only\":", out);
+	json_file_num(out, present ? tpg : "", "attrib/demo_mode_login_only");
+	fputs(",\"fence_stuck\":", out);
 	status_stuck(out, present ? o : NULL, tpg, "-");
 	fputs(",\"luns\":[", out);
 	for (i = 0; i < pl->n_luns; i++) {
@@ -2607,7 +2665,7 @@ static void status_port(FILE *out, const struct fab_tpg_plan *pl,
 					  l->backstore) &&
 				  !lstat(link, &st) && S_ISLNK(st.st_mode)));
 	}
-	fputs("],\"initiators\":[", out);
+	fputs("],\"acls\":[", out);
 	for (i = n = 0; i < pl->n_acls; i++) {
 		fputs(n++ ? "," : "", out);
 		status_fc_acl(out, ops, o, tpg, pl->acls[i].name, &pl->acls[i],
@@ -2626,29 +2684,47 @@ static void status_port(FILE *out, const struct fab_tpg_plan *pl,
 	fputs("]}", out);
 }
 
-void fab_status_all(FILE *out, const struct fab_conf *conf)
+/* One FC target record: its ID, ports, LUN base and initiators */
+static void status_fc_target(FILE *out, const struct fab_conf *conf,
+			     const struct fab_fc_target *t)
 {
-	struct fab_tpgs	 tpgs;
-	struct owned	*o;
-	char		 err[512], driver[64], reason[256];
-	int		 i, k, n = 0, known;
+	int i, n = t->n_ports ? t->n_ports : conf->n_fc_ports;
 
-	/* iSCSI as ever; an FC-only configuration has no iSCSI line */
-	if (conf->iscsi || !conf->fc)
-		fab_status(out, &fabric_iscsi, conf);
-	if (!conf->fc)
-		return;
-	o = malloc(sizeof(*o));
-	if (!o || fab_compile_tpgs(conf, &tpgs, err, sizeof(err))) {
-		fprintf(out, "{\"fabric\":\"fc\",\"error\":");
-		json_str(out, o ? err : "out of memory");
-		fputs("}\n", out);
-		if (o)
-			fab_free_tpgs(&tpgs);
-		free(o);
+	fprintf(out, "{\"id\":%ld,\"ports\":[", t->id);
+	for (i = 0; i < n; i++) {
+		fputs(i ? "," : "", out);
+		json_str(out, t->n_ports ? t->ports[i] : conf->fc_ports[i]);
+	}
+	fprintf(out, "],\"lun_base\":%u,\"initiators\":[", t->lun_base);
+	for (i = 0; i < t->n_initiators; i++) {
+		fputs(i ? "," : "", out);
+		json_str(out, t->initiators[i]);
+	}
+	fputs("]}", out);
+}
+
+/* The FC members of a schema 2 status object */
+static void status_fc(FILE *out, const struct fab_conf *conf, struct owned *o)
+{
+	struct fab_tpgs	tpgs;
+	char		err[512], driver[64], reason[256], warn[512];
+	int		used[FAB_MAX_FC_FABRICS] = { 0 };
+	int		i, k, n = 0, known;
+
+	if (fab_compile_tpgs(conf, &tpgs, err, sizeof(err))) {
+		fputs("\"error\":", out);
+		json_str(out, err);
+		fputs(",\"fc_targets\":[],\"ports\":[],\"fc_stale\":[],\"warnings\":[]",
+		      out);
+		fab_free_tpgs(&tpgs);
 		return;
 	}
-	fputs("{\"fabric\":\"fc\",\"ports\":[", out);
+	fputs("\"fc_targets\":[", out);
+	for (i = 0; i < conf->n_fc_targets; i++) {
+		fputs(i ? "," : "", out);
+		status_fc_target(out, conf, &conf->fc_targets[i]);
+	}
+	fputs("],\"ports\":[", out);
 	for (i = 0; i < tpgs.n; i++) {
 		struct fab_tpg_plan	*pl = tpgs.plan[i];
 		struct run		 r;
@@ -2663,6 +2739,8 @@ void fab_status_all(FILE *out, const struct fab_conf *conf)
 						    sizeof(reason)));
 		snprintf(pl->reason, sizeof(pl->reason), "%s", reason);
 		if (pl->ops) {
+			for (k = 0; fab_fc_fabrics[k]; k++)
+				used[k] |= fab_fc_fabrics[k] == pl->ops;
 			memset(&r, 0, sizeof(r));
 			r.ops = pl->ops;
 			r.n = 1;
@@ -2675,7 +2753,7 @@ void fab_status_all(FILE *out, const struct fab_conf *conf)
 		status_port(out, pl, driver, pl->ops ? o : NULL);
 	}
 	/* Owned ports no longer configured: the next apply removes them */
-	fputs("],\"stale\":[", out);
+	fputs("],\"fc_stale\":[", out);
 	n = 0;
 	for (k = 0; fab_fc_fabrics[k]; k++) {
 		state_read(fab_fc_fabrics[k], o);
@@ -2690,14 +2768,45 @@ void fab_status_all(FILE *out, const struct fab_conf *conf)
 				continue;
 			fprintf(out, "%s{\"fabric\":", n++ ? "," : "");
 			json_str(out, fab_fc_fabrics[k]->name);
-			fputs(",\"port\":", out);
+			fputs(",\"wwpn\":", out);
 			json_str(out, o->wwn[i]);
 			fputc('}', out);
 		}
 	}
-	fputs("]}\n", out);
+	/* Warnings of the fabrics that run a configured port */
+	fputs("],\"warnings\":[", out);
+	n = 0;
+	for (k = 0; fab_fc_fabrics[k]; k++) {
+		if (!used[k] || !fab_fc_fabrics[k]->status_warning ||
+		    !fab_fc_fabrics[k]->status_warning(warn, sizeof(warn)))
+			continue;
+		fputs(n++ ? "," : "", out);
+		json_str(out, warn);
+	}
+	fputc(']', out);
 	fab_free_tpgs(&tpgs);
+}
+
+void fab_status_all(FILE *out, const struct fab_conf *conf)
+{
+	struct owned *o;
+
+	/* iSCSI only: schema 1, as before FC */
+	if (!conf->fc) {
+		fab_status(out, &fabric_iscsi, conf);
+		return;
+	}
+	fputs("{\"schema\":2,", out);
+	status_iscsi(out, &fabric_iscsi, conf);
+	fputc(',', out);
+	o = malloc(sizeof(*o));
+	if (o)
+		status_fc(out, conf, o);
+	else
+		fputs("\"error\":\"out of memory\",\"fc_targets\":[],\"ports\":[],"
+		      "\"fc_stale\":[],\"warnings\":[]", out);
 	free(o);
+	fputs("}\n", out);
 }
 
 /* ---- iSCSI ---- */
@@ -2923,4 +3032,243 @@ const struct fabric_ops fabric_iscsi = {
 	.apply_acl		= iscsi_apply_acl,
 	.status_endpoints	= iscsi_status_endpoints,
 	.session_present	= iscsi_session_present,
+};
+
+/* ---- qla2xxx ---- */
+
+/*
+ * tcm_qla2xxx names a port's target by its WWPN, lowercase with colons
+ * (tcm_qla2xxx_npiv_extract_wwn() accepts that form), as fab_fc_wwn() writes
+ */
+static int qla_valid_wwn(const char *wwn)
+{
+	char n[FAB_WWN_MAX];
+
+	return !fab_fc_wwn(wwn, n) && !strcmp(n, wwn);
+}
+
+/* A qla2xxx module parameter, 0 or -1 */
+static int qla_param(const char *name, char *v, size_t len)
+{
+	char p[PATHLEN];
+
+	return mkpath(p, "%s/module/qla2xxx/parameters/%s", sysfs_root, name) ||
+	       cfs_read(p, v, len) ? -1 : 0;
+}
+
+/*
+ * Ports serve as targets only: qlini_mode=disabled, or dual with the host's
+ * own qlini_mode disabled. That attribute exists only in dual mode
+ * (qla_host_attr_is_visible(), drivers/scsi/qla2xxx/qla_attr.c). The other
+ * modes are valid driver setups, but in each one the port keeps or can
+ * take the initiator role, and switching roles resets the ISP.
+ */
+static int qla_mode_check(const char *host, char *reason, size_t len)
+{
+	char	p[PATHLEN], mode[32], hmode[32];
+	int	has_host;
+
+	if (qla_param("qlini_mode", mode, sizeof(mode))) {
+		snprintf(reason, len, "cannot read the qla2xxx parameter qlini_mode; is qla2xxx loaded?");
+		return -1;
+	}
+	has_host = !mkpath(p, "%s/class/scsi_host/%s/qlini_mode", sysfs_root,
+			   host) && !cfs_read(p, hmode, sizeof(hmode));
+	if (has_host && strcmp(mode, "dual")) {
+		snprintf(reason, len, "%s has its own qlini_mode (%s) while the qla2xxx qlini_mode is %s; only dual mode has one",
+			 host, hmode, mode);
+		return -1;
+	}
+	if (!strcmp(mode, "disabled"))
+		return 0;
+	if (!strcmp(mode, "enabled")) {
+		snprintf(reason, len, "qla2xxx qlini_mode=enabled makes every port an initiator; set qlini_mode=disabled (modprobe.d, then rebuild the initrd)");
+		return -1;
+	}
+	if (!strcmp(mode, "exclusive")) {
+		snprintf(reason, len, "qla2xxx qlini_mode=exclusive switches %s from initiator to target when a target is enabled; set qlini_mode=disabled, or dual with %s set to disabled",
+			 host, host);
+		return -1;
+	}
+	if (strcmp(mode, "dual")) {
+		snprintf(reason, len, "qla2xxx qlini_mode=%s is not a mode mhvtl-fabrics knows", mode);
+		return -1;
+	}
+	if (!has_host) {
+		snprintf(reason, len, "qla2xxx qlini_mode=dual, but %s has no qlini_mode of its own", host);
+		return -1;
+	}
+	if (strcmp(hmode, "disabled")) {
+		snprintf(reason, len, "qla2xxx qlini_mode=dual leaves each port's role to its own qlini_mode, and %s's is %s; write disabled to /sys/class/scsi_host/%s/qlini_mode",
+			 host, hmode, host);
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * A port in target-only mode has no link until its target is enabled, so
+ * a down link degrades the port only once this tool's TPG is enabled on it
+ */
+static int qla_check_port(const char *wwn, char *reason, size_t len)
+{
+	char	host[64], p[PATHLEN], v[32];
+
+	if (fab_fc_host(wwn, host, sizeof(host))) {
+		snprintf(reason, len, "no FC host has this port name");
+		return -1;
+	}
+	if (qla_mode_check(host, reason, len))
+		return -1;
+	if (mkpath(p, "%s/qla2xxx/%s/" TPG "/enable", cfs_root, wwn) ||
+	    cfs_read(p, v, sizeof(v)) || strcmp(v, "1"))
+		return 0;
+	if (mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root, host) ||
+	    cfs_read(p, v, sizeof(v)))
+		snprintf(v, sizeof(v), "unknown");
+	if (!strcmp(v, "Online"))
+		return 0;
+	snprintf(reason, len, "%s: link %s", host, v);
+	return -1;
+}
+
+/*
+ * Explicit ACLs only. tcm_qla2xxx creates a TPG in demo mode
+ * (generate_node_acls=1, cache_dynamic_acls=1): any initiator would log in.
+ * Written and read back before the first LUN is linked.
+ */
+static int qla_apply_tpg(const char *tpg, const struct fab_tpg_plan *plan)
+{
+	static const char *const attrs[][2] = {
+		{ "generate_node_acls", "0" },
+		{ "cache_dynamic_acls", "0" },
+		{ "demo_mode_write_protect", "1" },
+	};
+	char	p[PATHLEN], v[16];
+	size_t	i;
+
+	(void)plan;
+	for (i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+		if (mkpath(p, "%s/attrib/%s", tpg, attrs[i][0]) ||
+		    cfs_write(p, attrs[i][1]) || cfs_read(p, v, sizeof(v)))
+			return -1;
+		if (strcmp(v, attrs[i][1])) {
+			errno = EIO;
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The FC session source: the driver's session list in debugfs,
+ * <debugfs>/qla2xxx/qla2xxx_<host_no>/tgt_sess (qla2x00_dfs_tgt_sess_show(),
+ * drivers/scsi/qla2xxx/qla_dfs.c), one line per fc_port: port ID, port
+ * name (%8phC, "21:00:00:24:ff:00:00:01") and loop ID. A port that logged
+ * out may stay listed with loop ID FC_NO_LOOP_ID (0x1000). LIO's own
+ * per-session statistics hang off mapped LUNs, which a fenced ACL no
+ * longer has. Unreadable (debugfs not mounted): -1, counted as a session.
+ */
+#define QLA_NO_LOOP_ID	0x1000
+
+static int qla_session_present(const char *tpg, const char *acl)
+{
+	char	 wwn[FAB_WWN_MAX], host[64], p[PATHLEN], line[256], name[FAB_WWN_MAX];
+	char	*slash, *tok, *save;
+	FILE	*fp;
+	int	 listed = -1;
+
+	/* tpg is .../qla2xxx/<wwn>/tpgt_1 */
+	snprintf(p, sizeof(p), "%s", tpg);
+	if (!(slash = strrchr(p, '/')))
+		return -1;
+	*slash = '\0';
+	if (!(slash = strrchr(p, '/')) || strlen(slash + 1) >= sizeof(wwn))
+		return -1;
+	snprintf(wwn, sizeof(wwn), "%s", slash + 1);
+	if (fab_fc_host(wwn, host, sizeof(host)) || strncmp(host, "host", 4) ||
+	    mkpath(p, "%s/qla2xxx/qla2xxx_%s/tgt_sess", fab_debugfs_root,
+		   host + 4) || !(fp = fopen(p, "r")))
+		return -1;
+	while (fgets(line, sizeof(line), fp)) {
+		/* Without a target (TPG never enabled) only the host line */
+		if (strstr(line, "Port Name")) {
+			listed = 0;
+			continue;
+		}
+		for (tok = strtok_r(line, " \t\n", &save); tok;
+		     tok = strtok_r(NULL, " \t\n", &save)) {
+			if (fab_fc_wwn(tok, name) || strcmp(name, acl))
+				continue;
+			tok = strtok_r(NULL, " \t\n", &save);
+			if (tok && strtol(tok, NULL, 0) != QLA_NO_LOOP_ID) {
+				fclose(fp);
+				return 1;
+			}
+			break;
+		}
+	}
+	fclose(fp);
+	return listed;
+}
+
+/* The running kernel's major version, or fab_kernel_release's */
+static int kernel_major(char *release, size_t len)
+{
+	struct utsname u;
+
+	if (fab_kernel_release[0])
+		snprintf(release, len, "%s", fab_kernel_release);
+	else if (!uname(&u))
+		snprintf(release, len, "%s", u.release);
+	else
+		snprintf(release, len, "unknown");
+	return atoi(release);
+}
+
+/*
+ * enable=0 ends tcm_qla2xxx's sessions, but on 6.12 a TPG toggle hung in
+ * target_wait_for_cmds() <- tcm_qla2xxx_free_session(); 7.x passed 20 of
+ * 20 (docs/design/fc-transport.md section 3). Older kernels keep the empty
+ * ACLs of logged-in initiators instead.
+ */
+static int qla_disable_on_remove(void)
+{
+	char r[sizeof(((struct utsname *)0)->release)];
+
+	return kernel_major(r, sizeof(r)) >= 7;
+}
+
+static int qla_status_warning(char *buf, size_t len)
+{
+	char r[sizeof(((struct utsname *)0)->release)];
+
+	if (kernel_major(r, sizeof(r)) >= 7)
+		return 0;
+	snprintf(buf, len, "tcm_qla2xxx on kernel %.64s: below 7.0 remove doesn't disable the target (a toggle hung on 6.12, not on 7.x) and keeps the empty ACLs of initiators still logged in",
+		 r);
+	return 1;
+}
+
+/* FC-Tape (PRLI Retry, SRR) from ql2xtgt_tape_enable, Linux 6.19 on */
+static int qla_fc_tape(void)
+{
+	char v[16];
+
+	if (qla_param("ql2xtgt_tape_enable", v, sizeof(v)))
+		return -1;
+	return strcmp(v, "0") != 0;
+}
+
+const struct fabric_ops fabric_qla2xxx = {
+	.name			= "qla2xxx",
+	.valid_wwn		= qla_valid_wwn,
+	.driver			= "qla2xxx",
+	.apply_tpg		= qla_apply_tpg,
+	.check_port		= qla_check_port,
+	.session_present	= qla_session_present,
+	.fence			= fab_fence_unmap,
+	.disable_on_remove	= qla_disable_on_remove,
+	.fc_tape		= qla_fc_tape,
+	.status_warning		= qla_status_warning,
 };

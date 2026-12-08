@@ -117,11 +117,12 @@ FC records export libraries through HBA ports in target mode. They are kept
 apart from the iSCSI records: one library can have an \fBiSCSI target\fR
 and an \fBFC target\fR record, and a file with only FC records needs no
 \fBiSCSI\fR record. Each port is exported by the FC fabric of the driver
-bound to its PCI function. This version has no FC target driver yet:
-\fBcheck\fR validates FC records and prints their plan, and \fBapply\fR
-reports a port no supported driver runs as degraded and leaves it alone
-(see
-.BR mhvtl-fabrics (1)).
+bound to its PCI function: \fBqla2xxx\fR (QLogic, through
+\fBtcm_qla2xxx\fR). \fBapply\fR reports a port no supported driver runs,
+or one that isn't ready as a target, as degraded and leaves it alone; see
+\fBFIBRE CHANNEL\fR in
+.BR mhvtl-fabrics (1)
+for preparing the ports.
 .PP
 WWNs are written \fBxx:xx:xx:xx:xx:xx:xx:xx\fR or \fB0x\fR and 16 hex
 digits, in either case, and used in lower case with colons, the form the

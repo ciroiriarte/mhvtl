@@ -2056,7 +2056,8 @@ static void fc_teardown(void)
 	fakefc_session = fakefc_disable = 0;
 	fab_fence_timeout = FAB_FENCE_TIMEOUT;
 	fab_force_clear_wwn[0] = fab_force_clear_acl[0] = '\0';
-	fab_fc_fabrics[0] = NULL;
+	fab_fc_fabrics[0] = &fabric_qla2xxx;
+	fab_fc_fabrics[1] = NULL;
 	snprintf(sysfs_root, sizeof(sysfs_root), "/sys");
 	fake_teardown();
 }
@@ -2237,8 +2238,9 @@ void test_apply_shared_port_drive_add(void)
 
 void test_apply_fc_port_state(void)
 {
-	char	*out = NULL, p[256];
-	size_t	 len = 0;
+	char		*out = NULL, p[256];
+	const char	*want;
+	size_t		 len = 0;
 	FILE	*fp;
 
 	fc_setup();
@@ -2259,18 +2261,26 @@ void test_apply_fc_port_state(void)
 	fp = open_memstream(&out, &len);
 	fab_status_all(fp, &conf);
 	fclose(fp);
-	TEST_CHECK_(strstr(out, "{\"fabric\":\"fc\",\"ports\":[{\"port\":\"" FC_A
-			   "\",\"fabric\":\"fakefc\",\"driver\":\"fakefc_pci\","
-			   "\"degraded_reason\":null,\"present\":true,\"enabled\":true,")
-		    != NULL, "status: %s", out);
-	TEST_CHECK_(strstr(out, "\"initiators\":[{\"name\":\"" FC_I1
+	want = "{\"schema\":2,\"targets\":[],\"stale\":[],"
+	       "\"fc_targets\":[{\"id\":10,\"ports\":[\"" FC_A "\"],"
+	       "\"lun_base\":0,\"initiators\":[\"" FC_I1 "\"]}],"
+	       "\"ports\":[{\"wwpn\":\"" FC_A "\",\"fabric\":\"fakefc\","
+	       "\"driver\":\"fakefc_pci\",\"host\":\"host5\","
+	       "\"link_state\":null,\"speed\":null,"
+	       "\"degraded_reason\":null,\"fc_tape\":null,"
+	       "\"experimental\":false,\"rtpi\":null,\"present\":true,"
+	       "\"enabled\":true,";
+	TEST_CHECK_(!strncmp(out, want, strlen(want)), "status: %s", out);
+	TEST_CHECK_(strstr(out, "\"acls\":[{\"name\":\"" FC_I1
 			   "\",\"configured\":true,\"present\":true,\"logged_in\":false,"
-			   "\"acl_retained\":null,\"fence_stuck\":null,\"luns\":["
-			   "{\"lun\":0,\"tpg_lun\":10},{\"lun\":1,\"tpg_lun\":11},"
-			   "{\"lun\":2,\"tpg_lun\":12}]}]}],\"stale\":[]}\n")
+			   "\"acl_retained\":null,\"fence_stuck\":null,\"mapped_luns\":["
+			   "{\"mapped_lun\":0,\"tpg_lun\":10},{\"mapped_lun\":1,\"tpg_lun\":11},"
+			   "{\"mapped_lun\":2,\"tpg_lun\":12}]}]}],\"fc_stale\":[],"
+			   "\"warnings\":[]}\n")
 		    != NULL, "status: %s", out);
-	/* No iSCSI line for an FC-only configuration */
-	TEST_CHECK_(!strstr(out, "\"fabric\":\"iscsi\""), "status: %s", out);
+	/* One object, no iSCSI line of its own */
+	TEST_CHECK_(!strstr(out, "\"fabric\":\"iscsi\"") &&
+		    strchr(out, '\n') == out + strlen(out) - 1, "status: %s", out);
 	free(out);
 
 	/* A port no longer configured is stale until apply removes it */
@@ -2279,7 +2289,7 @@ void test_apply_fc_port_state(void)
 	fp = open_memstream(&out, &len);
 	fab_status_all(fp, &conf);
 	fclose(fp);
-	TEST_CHECK_(strstr(out, "\"stale\":[{\"fabric\":\"fakefc\",\"port\":\""
+	TEST_CHECK_(strstr(out, "\"fc_stale\":[{\"fabric\":\"fakefc\",\"wwpn\":\""
 			   FC_A "\"}]") != NULL, "status: %s", out);
 	free(out);
 	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
@@ -2337,8 +2347,9 @@ void test_apply_all_mixed(void)
 	fp = open_memstream(&out, &len);
 	fab_status_all(fp, &conf);
 	fclose(fp);
-	TEST_CHECK_(!strncmp(out, "{\"fabric\":\"iscsi\",", 18) &&
-		    strstr(out, "}\n{\"fabric\":\"fc\",\"ports\":[{\"port\":\"" FC_A),
+	TEST_CHECK_(!strncmp(out, "{\"schema\":2,\"targets\":[{\"id\":10,", 31) &&
+		    strstr(out, "],\"ports\":[{\"wwpn\":\"" FC_A) &&
+		    strchr(out, '\n') == out + strlen(out) - 1,
 		    "status: %s", out);
 	free(out);
 	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
@@ -2730,7 +2741,7 @@ void test_degraded_port(void)
 	TEST_CHECK_(!strcmp(err, "FC port " FC_A ": link down"), "error: %s", err);
 	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
 	TEST_CHECK(links_to(FCACL(FC_I1, 1), FC_B, "", "lun_11"));
-	TEST_CHECK_(strstr(status_all_text(), "{\"port\":\"" FC_A "\",\"fabric\":\"fakefc\",\"driver\":\"fakefc_pci\",\"degraded_reason\":\"link down\",\"present\":false")
+	TEST_CHECK_(strstr(status_all_text(), "{\"wwpn\":\"" FC_A "\",\"fabric\":\"fakefc\",\"driver\":\"fakefc_pci\",\"host\":\"host5\",\"link_state\":null,\"speed\":null,\"degraded_reason\":\"link down\"")
 		    != NULL, "status: %s", status_all_text());
 	/* Any other failure still stops the run: exit 1 */
 	fakefc_fail_tpg = 1;
@@ -3020,6 +3031,380 @@ void test_exit_precedence(void)
 	fc_teardown();
 }
 
+/* ---- qla2xxx (fake sysfs and debugfs) ---- */
+
+#define FC_C	"20:01:34:80:0d:20:51:aa"
+#define QTPG	"qla2xxx/" FC_B "/tpgt_1"
+#define QACL(init)	QTPG "/acls/" init
+
+/* Write val to root/rel, creating its directories */
+static void put_file(const char *rel, const char *val)
+{
+	char	 p[1024], *slash;
+	FILE	*fp;
+
+	snprintf(p, sizeof(p), "mkdir -p %s/%s", root, rel);
+	slash = strrchr(p, '/');
+	*slash = '\0';
+	TEST_ASSERT(system(p) == 0);
+	snprintf(p, sizeof(p), "%s/%s", root, rel);
+	fp = fopen(p, "w");
+	TEST_ASSERT(fp != NULL);
+	fputs(val, fp);
+	fclose(fp);
+}
+
+static void del_file(const char *rel)
+{
+	char p[1024];
+
+	snprintf(p, sizeof(p), "%s/%s", root, rel);
+	unlink(p);
+}
+
+/* The qla2xxx session list of host7 */
+static void tgt_sess(const char *sessions)
+{
+	char text[1024];
+
+	snprintf(text, sizeof(text), "qla2xxx_7\nPort ID   Port Name                Handle\n%s",
+		 sessions);
+	put_file("debug/qla2xxx/qla2xxx_7/tgt_sess", text);
+}
+
+/* host7 runs FC_B under qla2xxx in module mode mode, host mode hmode */
+static void qla_setup(const char *mode, const char *hmode)
+{
+	fc_setup();
+	fake_fc_host("host7", FC_B, "qla2xxx");
+	fab_fc_fabrics[0] = &fabric_qla2xxx;
+	fab_fc_fabrics[1] = NULL;
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", mode);
+	if (hmode)
+		put_file("sys/class/scsi_host/host7/qlini_mode", hmode);
+	put_file("sys/class/fc_host/host7/port_state", "Online\n");
+	put_file("sys/class/fc_host/host7/speed", "16 Gbit\n");
+	put_file("sys/module/qla2xxx/parameters/ql2xtgt_tape_enable", "1\n");
+	snprintf(fab_debugfs_root, sizeof(fab_debugfs_root), "%s/debug", root);
+	tgt_sess("");
+	strcpy(fab_kernel_release, "7.3.4-1-pve");
+}
+
+static void qla_teardown(void)
+{
+	fab_kernel_release[0] = '\0';
+	snprintf(fab_debugfs_root, sizeof(fab_debugfs_root), "/sys/kernel/debug");
+	fc_teardown();
+}
+
+void test_qla_valid_wwn(void)
+{
+	TEST_CHECK(fabric_qla2xxx.valid_wwn(FC_B));
+	TEST_CHECK(!fabric_qla2xxx.valid_wwn("20:01:34:80:0D:20:51:A9"));
+	TEST_CHECK(!fabric_qla2xxx.valid_wwn("0x200134800d2051a9"));
+	TEST_CHECK(!fabric_qla2xxx.valid_wwn("naa.200134800d2051a9"));
+	TEST_CHECK(!fabric_qla2xxx.valid_wwn(""));
+}
+
+void test_qla_modes(void)
+{
+	static const struct {
+		const char *mode, *hmode, *reason;
+	} cases[] = {
+		/* accepted */
+		{ "disabled", NULL, NULL },
+		{ "dual", "disabled", NULL },
+		/* refused */
+		{ "enabled", NULL, "qlini_mode=enabled makes every port an initiator" },
+		{ "exclusive", NULL, "qlini_mode=exclusive switches host7 from initiator to target" },
+		{ "dual", "enabled", "host7's is enabled; write disabled to /sys/class/scsi_host/host7/qlini_mode" },
+		{ "dual", "exclusive", "host7's is exclusive" },
+		{ "dual", "dual", "host7's is dual" },
+		{ "disabled", "disabled", "host7 has its own qlini_mode (disabled) while the qla2xxx qlini_mode is disabled" },
+		{ "dual", NULL, "qla2xxx qlini_mode=dual, but host7 has no qlini_mode of its own" },
+	};
+	char	reason[256];
+	size_t	i;
+	int	r;
+
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		qla_setup(cases[i].mode, cases[i].hmode);
+		reason[0] = '\0';
+		r = fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason));
+		if (!cases[i].reason)
+			TEST_CHECK_(r == 0, "%s/%s: %s", cases[i].mode,
+				    cases[i].hmode ? cases[i].hmode : "-", reason);
+		else
+			TEST_CHECK_(r == -1 && strstr(reason, cases[i].reason),
+				    "%s/%s: %d %s", cases[i].mode,
+				    cases[i].hmode ? cases[i].hmode : "-", r, reason);
+		qla_teardown();
+	}
+
+	/* No module loaded */
+	qla_setup("disabled", NULL);
+	del_file("sys/module/qla2xxx/parameters/qlini_mode");
+	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == -1);
+	TEST_CHECK_(strstr(reason, "cannot read the qla2xxx parameter qlini_mode"),
+		    "%s", reason);
+	qla_teardown();
+}
+
+void test_qla_link(void)
+{
+	char	reason[256];
+
+	qla_setup("disabled", NULL);
+	/* No link before the target is enabled: not degraded */
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == 0);
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* Enabled, link down: degraded, left alone, exit 4 */
+	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == -1);
+	TEST_CHECK_(!strcmp(reason, "host7: link Linkdown"), "%s", reason);
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": host7: link Linkdown"),
+		    "%s", err);
+	put_file("sys/class/fc_host/host7/port_state", "Online\n");
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	qla_teardown();
+}
+
+void test_qla_apply_tpg(void)
+{
+	char		*log = NULL, *gen, *lun, p[2048];
+	const char	*st;
+
+	qla_setup("dual", "disabled");
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	TEST_ASSERT_(apply_logged(&log) == 0, "%s", err);
+	gen = strstr(log, "write " QTPG "/attrib/generate_node_acls 0\n");
+	lun = strstr(log, "mkdir " QTPG "/lun/lun_");
+	TEST_CHECK_(gen && lun && gen < lun,
+		    "generate_node_acls=0 not before the first LUN:\n%s", log);
+	TEST_CHECK_(strstr(log, "write " QTPG "/attrib/cache_dynamic_acls 0\n") &&
+		    strstr(log, "write " QTPG "/attrib/demo_mode_write_protect 1\n") &&
+		    strstr(log, "write " QTPG "/attrib/cache_dynamic_acls 0\n") < lun,
+		    "attributes:\n%s", log);
+	free(log);
+	TEST_CHECK(links_to(QACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	TEST_CHECK_(!strcmp(state_text(), "qla2xxx " FC_B "\n"),
+		    "state: %s", state_text());
+	st = status_all_text();
+	TEST_CHECK_(strstr(st, "{\"wwpn\":\"" FC_B "\",\"fabric\":\"qla2xxx\","
+			   "\"driver\":\"qla2xxx\",\"host\":\"host7\","
+			   "\"link_state\":\"Online\",\"speed\":\"16 Gbit\","
+			   "\"degraded_reason\":null,\"fc_tape\":true,"
+			   "\"experimental\":false,\"rtpi\":null,\"present\":true,"
+			   "\"enabled\":true,\"generate_node_acls\":0,"
+			   "\"cache_dynamic_acls\":0,\"demo_mode_login_only\":null,"),
+		    "status: %s", st);
+	TEST_CHECK_(strstr(st, "\"warnings\":[]}"), "status: %s", st);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+
+	/* An attribute that doesn't read back as written fails the apply */
+	snprintf(p, sizeof(p), "mkdir -p %s/" QTPG "/attrib && ln -s /dev/null %s/"
+		 QTPG "/attrib/generate_node_acls", cfs_root, cfs_root);
+	TEST_ASSERT(system(p) == 0);
+	put_state("qla2xxx " FC_B "\n");
+	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == -1);
+	TEST_CHECK_(strstr(err, FC_B ": cannot set TPG attributes"), "%s", err);
+	TEST_CHECK(!exists(QTPG "/lun/lun_0%s%s", "", ""));
+	qla_teardown();
+}
+
+void test_qla_session_present(void)
+{
+	char tpg[1024];
+
+	qla_setup("disabled", NULL);
+	snprintf(tpg, sizeof(tpg), "%s/" QTPG, cfs_root);
+	/* No debugfs: unknown */
+	del_file("debug/qla2xxx/qla2xxx_7/tgt_sess");
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == -1);
+	/* No target yet: only the host line, unknown */
+	put_file("debug/qla2xxx/qla2xxx_7/tgt_sess", "qla2xxx_7\n");
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == -1);
+	tgt_sess("");
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 0);
+	tgt_sess("01:02:00  " FC_I2 "  1\n01:03:00  " FC_I1 "  2\n");
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 1);
+	/* Listed after logout with FC_NO_LOOP_ID */
+	tgt_sess("01:03:00  " FC_I1 "  4096\n");
+	TEST_CHECK(fabric_qla2xxx.session_present(tpg, FC_I1) == 0);
+	qla_teardown();
+}
+
+/* remove with I1 logged in, on kernel release */
+static void qla_remove_live(const char *release, int disables)
+{
+	char	*log = NULL, *enable, *last;
+	size_t	 len = 0;
+
+	qla_setup("disabled", NULL);
+	strcpy(fab_kernel_release, release);
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	tgt_sess("01:03:00  " FC_I1 "  2\n");
+	fab_fence_timeout = 0;
+	TEST_CHECK(fabric_qla2xxx.disable_on_remove() == disables);
+	cfs_fake_log = open_memstream(&log, &len);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 1);
+	fclose(cfs_fake_log);
+	cfs_fake_log = NULL;
+	enable = strstr(log, "write " QTPG "/enable 0\n");
+	last = strstr(log, "rmdir " QTPG "/lun/lun_10\n");
+	if (disables)
+		TEST_CHECK_(enable && last && enable > last, "%s:\n%s", release, log);
+	else
+		TEST_CHECK_(!enable && last, "%s:\n%s", release, log);
+	free(log);
+	TEST_CHECK(exists(QACL(FC_I1) "%s%s", "", ""));
+	TEST_CHECK(!exists(QTPG "/lun/lun_0%s%s", "", ""));
+	/* Logged out */
+	tgt_sess("");
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("qla2xxx/" FC_B "%s%s", "", ""));
+	qla_teardown();
+}
+
+void test_qla_enable_policy(void)
+{
+	const char *st;
+
+	qla_remove_live("7.3.4-1-pve", 1);
+	qla_remove_live("6.12.118+deb13-amd64", 0);
+
+	qla_setup("disabled", NULL);
+	strcpy(fab_kernel_release, "6.12.118+deb13-amd64");
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	st = status_all_text();
+	TEST_CHECK_(strstr(st, "\"warnings\":[\"tcm_qla2xxx on kernel 6.12.118+deb13-amd64: ")
+		    != NULL, "status: %s", st);
+	qla_teardown();
+}
+
+void test_qla_fence(void)
+{
+	char		*log = NULL;
+	struct fab_fc_target *r;
+
+	qla_setup("disabled", NULL);
+	r = fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	strcpy(r->initiators[r->n_initiators++], FC_I2);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* I2 revoked while logged in: unmapped, ACL kept */
+	r->n_initiators = 1;
+	tgt_sess("01:03:00  " FC_I2 "  2\n");
+	fab_fence_timeout = 0;
+	TEST_CHECK_(apply_logged(&log) == 0, "%s", err);
+	TEST_CHECK_(strstr(log, "unlink " QACL(FC_I2) "/lun_0/lun\n") &&
+		    !strstr(log, "rmdir " QACL(FC_I2) "\n"), "%s", log);
+	free(log);
+	TEST_CHECK_(strstr(status_all_text(), "{\"name\":\"" FC_I2 "\",\"configured\":false,"
+			   "\"present\":true,\"logged_in\":true,"
+			   "\"acl_retained\":\"session active\",\"fence_stuck\":null,"
+			   "\"mapped_luns\":[]}"), "status: %s", status_all_text());
+	/* Logged out: removed */
+	tgt_sess("01:03:00  " FC_I2 "  4096\n");
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists(QACL(FC_I2) "%s%s", "", ""));
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	qla_teardown();
+}
+
+/* ---- status schema 2 (tests/test_fabrics_status_schema.sh) ---- */
+
+static int starts(const char *s, const char *prefix)
+{
+	return !strncmp(s, prefix, strlen(prefix));
+}
+
+/* Write the status to $MHVTL_STATUS_DUMP/name.json when set */
+static void dump_status(const char *name, const char *st)
+{
+	const char	*dir = getenv("MHVTL_STATUS_DUMP");
+	char		 p[1024];
+	FILE		*fp;
+
+	if (!dir)
+		return;
+	snprintf(p, sizeof(p), "%s/%s.json", dir, name);
+	fp = fopen(p, "w");
+	TEST_ASSERT(fp != NULL);
+	fputs(st, fp);
+	fclose(fp);
+}
+
+/*
+ * FC on top of whatever conf holds: library 10 on qla2xxx port FC_B with
+ * I2 revoked while logged in, port FC_C bound to lpfc (degraded), a stale
+ * owned port, kernel 6.12 (a warning)
+ */
+static void status_fc_fixture(void)
+{
+	struct fab_fc_target	*r;
+	FILE			*fp;
+
+	fake_fc_host("host8", FC_C, "lpfc");
+	strcpy(fab_kernel_release, "6.12.118+deb13-amd64");
+	r = fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	strcpy(r->initiators[r->n_initiators++], FC_I2);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	r->n_initiators = 1;
+	r->n_ports = 0;			/* every port: FC_B and FC_C */
+	fc_port(&conf, FC_C);
+	tgt_sess("01:03:00  " FC_I2 "  2\n");
+	fab_fence_timeout = 0;
+	TEST_ASSERT(fab_apply_all(&conf, err, sizeof(err)) == 1);
+	put_file("target/" QTPG "/rtpi", "0x1\n");
+	fp = fopen(state, "a");
+	TEST_ASSERT(fp != NULL);
+	fputs("qla2xxx 20:01:34:80:0d:20:51:ff\n", fp);
+	fclose(fp);
+}
+
+void test_status_schema(void)
+{
+	const char *st;
+
+	/* iSCSI only: schema 1, unchanged */
+	fake_setup();
+	TEST_ASSERT(plan(CONF_TWO, &conf, err, sizeof(err)) == 0);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	st = status_all_text();
+	TEST_CHECK_(starts(st, "{\"fabric\":\"iscsi\",\"targets\":[{") &&
+		    !strstr(st, "\"schema\""), "status: %s", st);
+	dump_status("iscsi", st);
+	fake_teardown();
+
+	/* FC only */
+	qla_setup("disabled", NULL);
+	status_fc_fixture();
+	st = status_all_text();
+	TEST_CHECK_(starts(st, "{\"schema\":2,\"targets\":[],"), "status: %s", st);
+	TEST_CHECK_(strstr(st, "\"rtpi\":1,") &&
+		    strstr(st, "\"acl_retained\":\"session active\"") &&
+		    strstr(st, "\"degraded_reason\":\"host8: driver lpfc is not a target driver mhvtl-fabrics supports\"") &&
+		    strstr(st, "\"fc_stale\":[{\"fabric\":\"qla2xxx\",\"wwpn\":\"20:01:34:80:0d:20:51:ff\"}]") &&
+		    strstr(st, "\"warnings\":[\"tcm_qla2xxx on kernel 6.12"),
+		    "status: %s", st);
+	dump_status("fc", st);
+	qla_teardown();
+
+	/* Both */
+	qla_setup("disabled", NULL);
+	TEST_ASSERT(plan(CONF_TWO, &conf, err, sizeof(err)) == 0);
+	status_fc_fixture();
+	st = status_all_text();
+	TEST_CHECK_(starts(st, "{\"schema\":2,\"targets\":[{\"id\":10,") &&
+		    strstr(st, "\"ports\":[{\"wwpn\":\"" FC_B "\""), "status: %s", st);
+	dump_status("mixed", st);
+	qla_teardown();
+}
+
 TEST_LIST = {
 	{ "parse_full", test_parse_full },
 	{ "parse_field_names_are_loose", test_parse_field_names_are_loose },
@@ -3087,5 +3472,13 @@ TEST_LIST = {
 	{ "remove_live_session", test_remove_live_session },
 	{ "fence_marker", test_fence_marker },
 	{ "exit_precedence", test_exit_precedence },
+	{ "qla_valid_wwn", test_qla_valid_wwn },
+	{ "qla_modes", test_qla_modes },
+	{ "qla_link", test_qla_link },
+	{ "qla_apply_tpg", test_qla_apply_tpg },
+	{ "qla_session_present", test_qla_session_present },
+	{ "qla_enable_policy", test_qla_enable_policy },
+	{ "qla_fence", test_qla_fence },
+	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

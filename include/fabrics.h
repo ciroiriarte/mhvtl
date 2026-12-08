@@ -337,6 +337,12 @@ struct fabric_ops {
 	 * ACLs go. NULL: never.
 	 */
 	int		(*disable_on_remove)(void);
+	/* status: the fabric is experimental (FC; known kernel defects) */
+	int		experimental;
+	/* status: FC-Tape enabled on the fabric's ports: 1, 0, -1 unknown */
+	int		(*fc_tape)(void);
+	/* status: a warning about the fabric on this host into buf, or 0 */
+	int		(*status_warning)(char *buf, size_t len);
 };
 
 /*
@@ -347,6 +353,8 @@ int fab_fence_unmap(const char *tpg, const char *acl, const unsigned *mapped,
 		    int n);
 
 extern const struct fabric_ops fabric_iscsi;
+/* QLogic tcm_qla2xxx, for ports bound to qla2xxx */
+extern const struct fabric_ops fabric_qla2xxx;
 
 /*
  * The FC fabrics, NULL-terminated. An FC port is exported by the one whose
@@ -356,6 +364,16 @@ extern const struct fabric_ops *fab_fc_fabrics[FAB_MAX_FC_FABRICS + 1];
 
 /* sysfs root, normally /sys, where FC ports are found; tests change it */
 extern char sysfs_root[512];
+/* debugfs root, normally /sys/kernel/debug: qla2xxx session lists */
+extern char fab_debugfs_root[512];
+/* Kernel release ("7.3.4-1-pve"); "" (the default): the running kernel's */
+extern char fab_kernel_release[64];
+
+/*
+ * The fc_host of FC port wwn: its name ("host7") in host, 0, or -1 when no
+ * fc_host has that port name
+ */
+int fab_fc_host(const char *wwn, char *host, size_t len);
 
 /*
  * configfs root, normally /sys/kernel/config/target. Tests point it at a
@@ -420,15 +438,20 @@ void fab_status(FILE *out, const struct fabric_ops *ops,
  * fab_force). 0, 1 when there are such registrations, -1 on error.
  */
 int fab_check_fc(FILE *out, const struct fab_conf *conf);
-/* Every fabric: iSCSI as fab_remove() and fab_status(), plus FC ports */
 /*
- * 0, -1 on failure, 1 when FC targets were kept with empty ACLs of
- * initiators still logged in (their backstores are unlinked)
+ * Every fabric: iSCSI as fab_remove() and fab_status(), plus FC ports.
+ * fab_remove_all(): 0, -1 on failure, 1 when FC targets were kept with
+ * the empty ACLs of initiators still logged in (backstores unlinked).
  */
 int fab_remove_all(const struct fab_conf *conf, char *errbuf, size_t errlen);
 /* Record the existing target of FC port wwpn as this tool's */
 int fab_adopt(const struct fab_conf *conf, const char *wwpn, char *errbuf,
 	      size_t errlen);
+/*
+ * Without FC records, fab_status() of iSCSI (schema 1). With any, one
+ * object of schema 2: the iSCSI fields plus fc_targets, ports, fc_stale and
+ * warnings (tests/fabrics-status.schema.json, mhvtl-fabrics(1)).
+ */
 void fab_status_all(FILE *out, const struct fab_conf *conf);
 
 /* ---- nftables source address filter (usr/fabrics_nft.c) ---- */

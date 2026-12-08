@@ -363,6 +363,12 @@ int main(int argc, char *argv[])
 		env = getenv("MHVTL_SYSFS");
 		if (env)
 			snprintf(sysfs_root, sizeof(sysfs_root), "%s", env);
+		env = getenv("MHVTL_DEBUGFS");
+		if (env)
+			snprintf(fab_debugfs_root, sizeof(fab_debugfs_root), "%s", env);
+		env = getenv("MHVTL_KERNEL_RELEASE");
+		if (env)
+			snprintf(fab_kernel_release, sizeof(fab_kernel_release), "%s", env);
 	}
 
 	conf = calloc(1, sizeof(*conf));

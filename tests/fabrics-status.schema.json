@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/markh794/mhvtl/tests/fabrics-status.schema.json",
+  "title": "mhvtl-fabrics status",
+  "description": "Output of 'mhvtl-fabrics status', one object per line. Without FC records: schema 1, the iSCSI object as it has been since the iSCSI provisioner. With any FC record: schema 2, one object holding the iSCSI members plus the FC ones. See mhvtl-fabrics(1).",
+  "oneOf": [
+    { "$ref": "#/$defs/schema1" },
+    { "$ref": "#/$defs/schema2" }
+  ],
+  "$defs": {
+    "nullableString": { "type": ["string", "null"] },
+    "nullableInt": { "type": ["integer", "null"] },
+    "nullableBool": { "type": ["boolean", "null"] },
+    "lun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lun", "backstore", "backstore_ready", "mapped"],
+      "properties": {
+        "lun": { "type": "integer", "minimum": 0 },
+        "backstore": { "type": "string" },
+        "backstore_ready": { "type": "boolean" },
+        "mapped": { "type": "boolean" }
+      }
+    },
+    "iscsiTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "wwn", "present", "enabled", "endpoints", "luns", "initiators"],
+      "properties": {
+        "id": { "type": "integer" },
+        "wwn": { "type": "string" },
+        "present": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["portal", "mtu"],
+            "properties": {
+              "portal": { "type": "string" },
+              "mtu": { "$ref": "#/$defs/nullableInt" }
+            }
+          }
+        },
+        "luns": { "type": "array", "items": { "$ref": "#/$defs/lun" } },
+        "initiators": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "present", "chap", "mutual_chap", "logged_in"],
+            "properties": {
+              "name": { "type": "string" },
+              "present": { "type": "boolean" },
+              "chap": { "type": "boolean" },
+              "mutual_chap": { "type": "boolean" },
+              "logged_in": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "iscsiTargets": { "type": "array", "items": { "$ref": "#/$defs/iscsiTarget" } },
+    "iscsiStale": { "type": "array", "items": { "type": "string" } },
+    "allowedNetworks": { "type": "array", "items": { "type": "string" } },
+    "schema1": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fabric", "targets", "stale"],
+      "properties": {
+        "fabric": { "const": "iscsi" },
+        "targets": { "$ref": "#/$defs/iscsiTargets" },
+        "stale": { "$ref": "#/$defs/iscsiStale" },
+        "allowed_networks": { "$ref": "#/$defs/allowedNetworks" },
+        "firewall_loaded": { "$ref": "#/$defs/nullableBool" }
+      }
+    },
+    "fcTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "ports", "lun_base", "initiators"],
+      "properties": {
+        "id": { "type": "integer" },
+        "ports": { "type": "array", "items": { "type": "string" } },
+        "lun_base": { "type": "integer", "minimum": 0 },
+        "initiators": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "fcAcl": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "configured", "present", "logged_in", "acl_retained", "fence_stuck", "mapped_luns"],
+      "properties": {
+        "name": { "type": "string" },
+        "configured": { "type": "boolean" },
+        "present": { "type": "boolean" },
+        "logged_in": { "$ref": "#/$defs/nullableBool" },
+        "acl_retained": {
+          "description": "Why an ACL the configuration dropped is still there; null for a configured ACL or one that is gone",
+          "enum": ["session active", "session unknown", "pending", null]
+        },
+        "fence_stuck": {
+          "description": "The fence step that never returned, from the state file marker",
+          "$ref": "#/$defs/nullableString"
+        },
+        "mapped_luns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mapped_lun", "tpg_lun"],
+            "properties": {
+              "mapped_lun": { "type": "integer", "minimum": 0 },
+              "tpg_lun": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "fcPort": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wwpn", "fabric", "driver", "host", "link_state", "speed", "degraded_reason", "fc_tape", "experimental", "rtpi", "present", "enabled", "generate_node_acls", "cache_dynamic_acls", "demo_mode_login_only", "fence_stuck", "luns", "acls"],
+      "properties": {
+        "wwpn": { "type": "string" },
+        "fabric": { "$ref": "#/$defs/nullableString" },
+        "driver": { "$ref": "#/$defs/nullableString" },
+        "host": { "$ref": "#/$defs/nullableString" },
+        "link_state": { "$ref": "#/$defs/nullableString" },
+        "speed": { "$ref": "#/$defs/nullableString" },
+        "degraded_reason": { "$ref": "#/$defs/nullableString" },
+        "fc_tape": { "$ref": "#/$defs/nullableBool" },
+        "experimental": { "type": "boolean" },
+        "rtpi": { "$ref": "#/$defs/nullableInt" },
+        "present": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "generate_node_acls": { "$ref": "#/$defs/nullableInt" },
+        "cache_dynamic_acls": { "$ref": "#/$defs/nullableInt" },
+        "demo_mode_login_only": { "$ref": "#/$defs/nullableInt" },
+        "fence_stuck": { "$ref": "#/$defs/nullableString" },
+        "luns": { "type": "array", "items": { "$ref": "#/$defs/lun" } },
+        "acls": { "type": "array", "items": { "$ref": "#/$defs/fcAcl" } }
+      }
+    },
+    "schema2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "targets", "stale", "fc_targets", "ports", "fc_stale", "warnings"],
+      "properties": {
+        "schema": { "const": 2 },
+        "targets": { "$ref": "#/$defs/iscsiTargets" },
+        "stale": { "$ref": "#/$defs/iscsiStale" },
+        "allowed_networks": { "$ref": "#/$defs/allowedNetworks" },
+        "firewall_loaded": { "$ref": "#/$defs/nullableBool" },
+        "error": { "type": "string" },
+        "fc_targets": { "type": "array", "items": { "$ref": "#/$defs/fcTarget" } },
+        "ports": { "type": "array", "items": { "$ref": "#/$defs/fcPort" } },
+        "fc_stale": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["fabric", "wwpn"],
+            "properties": {
+              "fabric": { "type": "string" },
+              "wwpn": { "type": "string" }
+            }
+          }
+        },
+        "warnings": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

@@ -14,7 +14,7 @@ CONFIGS = $(MHVTL_CONF_FILE) $(DEVICE_CONF_FILE) $(LIB_CONTENTS_FILES)
 SAMPLE_CONFIGS = mhvtl_raw_bays.conf.sample
 ifdef TCMU
 # mhvtl-fabrics, like the handler, is only built with TCMU set
-SAMPLE_CONFIGS += fabrics.conf.sample
+SAMPLE_CONFIGS += fabrics.conf.sample qla2xxx-target.conf.sample
 endif
 
 # tmpfiles.d snippet creating the runtime directories; installed as mhvtl.conf.
