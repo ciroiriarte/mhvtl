@@ -3141,18 +3141,59 @@ const struct fabric_ops fabric_iscsi = {
 	.session_present	= iscsi_session_present,
 };
 
-/* ---- qla2xxx ---- */
+/* ---- FC fabrics, shared ---- */
 
 /*
- * tcm_qla2xxx names a port's target by its WWPN, lowercase with colons
- * (tcm_qla2xxx_npiv_extract_wwn() accepts that form), as fab_fc_wwn() writes
+ * tcm_qla2xxx and efct name a port's target by its WWPN, lowercase with
+ * colons (tcm_qla2xxx_npiv_extract_wwn() and efct_lio_parse_wwn() accept
+ * that form), as fab_fc_wwn() writes
  */
-static int qla_valid_wwn(const char *wwn)
+static int fc_valid_wwn(const char *wwn)
 {
 	char n[FAB_WWN_MAX];
 
 	return !fab_fc_wwn(wwn, n) && !strcmp(n, wwn);
 }
+
+/*
+ * A port in target-only mode has no link until its target is enabled
+ * (qla2xxx with qlini_mode disabled; efct, whose port starts offline and
+ * goes online at the TPG enable), so a down link of host degrades port wwn
+ * only once this fabric's TPG on it is enabled, and then as link-only (1)
+ */
+static int fc_link_check(const char *fabric, const char *wwn, const char *host,
+			 char *reason, size_t len)
+{
+	char	p[PATHLEN], v[32];
+
+	if (mkpath(p, "%s/%s/%s/" TPG "/enable", cfs_root, fabric, wwn) ||
+	    cfs_read(p, v, sizeof(v)) || strcmp(v, "1"))
+		return 0;
+	if (mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root, host) ||
+	    cfs_read(p, v, sizeof(v)))
+		snprintf(v, sizeof(v), "unknown");
+	if (!strcmp(v, "Online"))
+		return 0;
+	snprintf(reason, len, "%s: link %s", host, v);
+	return 1;
+}
+
+/* The port WWN of tpg, a path ending in <fabric>/<wwn>/tpgt_1: 0, or -1 */
+static int fc_tpg_wwn(const char *tpg, char *wwn)
+{
+	char	p[PATHLEN], *slash;
+
+	snprintf(p, sizeof(p), "%s", tpg);
+	if (!(slash = strrchr(p, '/')))
+		return -1;
+	*slash = '\0';
+	if (!(slash = strrchr(p, '/')) || strlen(slash + 1) >= FAB_WWN_MAX)
+		return -1;
+	strcpy(wwn, slash + 1);
+	return 0;
+}
+
+/* ---- qla2xxx ---- */
 
 /* A qla2xxx module parameter, 0 or -1 */
 static int qla_param(const char *name, char *v, size_t len)
@@ -3246,14 +3287,9 @@ static int qla_mode_check(const char *host, char *reason, size_t len)
 	return 0;
 }
 
-/*
- * A port in target-only mode has no link until its target is enabled, so
- * a down link degrades the port only once this tool's TPG is enabled on
- * it, and then as link-only (1)
- */
 static int qla_check_port(const char *wwn, char *reason, size_t len)
 {
-	char	host[64], p[PATHLEN], v[32];
+	char	host[64];
 
 	if (fab_fc_host(wwn, host, sizeof(host))) {
 		snprintf(reason, len, "no FC host has this port name");
@@ -3261,16 +3297,7 @@ static int qla_check_port(const char *wwn, char *reason, size_t len)
 	}
 	if (qla_mode_check(host, reason, len))
 		return -1;
-	if (mkpath(p, "%s/qla2xxx/%s/" TPG "/enable", cfs_root, wwn) ||
-	    cfs_read(p, v, sizeof(v)) || strcmp(v, "1"))
-		return 0;
-	if (mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root, host) ||
-	    cfs_read(p, v, sizeof(v)))
-		snprintf(v, sizeof(v), "unknown");
-	if (!strcmp(v, "Online"))
-		return 0;
-	snprintf(reason, len, "%s: link %s", host, v);
-	return 1;
+	return fc_link_check("qla2xxx", wwn, host, reason, len);
 }
 
 /*
@@ -3318,19 +3345,12 @@ static int qla_apply_tpg(const char *tpg, const struct fab_tpg_plan *plan)
 static int qla_session_present(const char *tpg, const char *acl)
 {
 	char	 wwn[FAB_WWN_MAX], host[64], p[PATHLEN], line[256], name[FAB_WWN_MAX];
-	char	*slash, *tok, *save;
+	char	*tok, *save;
 	FILE	*fp;
 	int	 listed = -1;
 
-	/* tpg is .../qla2xxx/<wwn>/tpgt_1 */
-	snprintf(p, sizeof(p), "%s", tpg);
-	if (!(slash = strrchr(p, '/')))
-		return -1;
-	*slash = '\0';
-	if (!(slash = strrchr(p, '/')) || strlen(slash + 1) >= sizeof(wwn))
-		return -1;
-	snprintf(wwn, sizeof(wwn), "%s", slash + 1);
-	if (fab_fc_host(wwn, host, sizeof(host)) || strncmp(host, "host", 4) ||
+	if (fc_tpg_wwn(tpg, wwn) ||
+	    fab_fc_host(wwn, host, sizeof(host)) || strncmp(host, "host", 4) ||
 	    mkpath(p, "%s/qla2xxx/qla2xxx_%s/tgt_sess", fab_debugfs_root,
 		   host + 4) || !(fp = fopen(p, "r")))
 		return -1;
@@ -3406,7 +3426,7 @@ static int qla_fc_tape(void)
 
 const struct fabric_ops fabric_qla2xxx = {
 	.name			= "qla2xxx",
-	.valid_wwn		= qla_valid_wwn,
+	.valid_wwn		= fc_valid_wwn,
 	.driver			= "qla2xxx",
 	.apply_tpg		= qla_apply_tpg,
 	.check_port		= qla_check_port,
