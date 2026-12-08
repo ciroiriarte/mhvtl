@@ -210,7 +210,11 @@ can take the initiator role, and a role change resets the adapter.
 example. \fBqla2xxx\fR is in the initrd, so rebuild it after the change
 (\fBupdate-initramfs \-u\fR, \fBdracut \-f\fR) and reboot.
 A port has no link in this mode until its target is enabled; once it is,
-a link that isn't \fBOnline\fR degrades the port.
+a link that isn't \fBOnline\fR degrades the port. Such a port is left as it
+is, except that ACLs the configuration dropped are removed once the
+driver lists their initiator as logged out: on a direct cable a revoked
+initiator going offline takes the link down, and would otherwise log in
+to its kept ACL again when it returns.
 \fBtcm_qla2xxx\fR creates targets in demo mode, where any initiator may log
 in; \fBapply\fR sets \fBgenerate_node_acls=0\fR and
 \fBcache_dynamic_acls=0\fR and reads them back before it links a LUN.

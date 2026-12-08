@@ -258,6 +258,7 @@ struct fab_tpg_plan {
 	 * so an owned target of another fabric for it is a leftover.
 	 */
 	int			 degraded;
+	int			 link_down;	/* degraded by its link alone */
 	int			 driver_known;
 	char			 reason[256];
 };
@@ -316,7 +317,10 @@ struct fabric_ops {
 	void		(*status_endpoints)(FILE *out, const char *tpg);
 	/*
 	 * Whether the port wwn can be a target now: 0, or -1 with the reason
-	 * the port is degraded. Reads sysfs only, so check works offline.
+	 * the port is degraded, or 1 with the reason when only its link is
+	 * down: then configfs still works, and apply still removes dropped
+	 * ACLs whose session is gone. Reads sysfs only, so check works
+	 * offline.
 	 */
 	int		(*check_port)(const char *wwn, char *reason, size_t len);
 	/*

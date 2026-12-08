@@ -3185,8 +3185,8 @@ void test_qla_link(void)
 	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == 0);
 	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
 	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
-	/* Enabled, link down: degraded, left alone, exit 4 */
-	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == -1);
+	/* Enabled, link down: degraded by its link (1), left alone, exit 4 */
+	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == 1);
 	TEST_CHECK_(!strcmp(reason, "host7: link Linkdown"), "%s", reason);
 	TEST_CHECK(fab_apply_all(&conf, err, sizeof(err)) == 1);
 	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": host7: link Linkdown"),
@@ -3344,6 +3344,120 @@ void test_qla_fence(void)
 	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
 	TEST_CHECK(!exists(QACL(FC_I2) "%s%s", "", ""));
 	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	qla_teardown();
+}
+
+/* VM 159 (Linux 7.3.7): the LPe31004 port offline, as tgt_sess lists it */
+#define SESS_GONE(init)	"00:00:02  " init "  4096\n"
+#define SESS_UP(init)	"00:00:02  " init "  0\n"
+
+/* Library 10 on FC_B for I1 and I2, I2 then revoked while logged in */
+static struct fab_fc_target *qla_retained_i2(void)
+{
+	struct fab_fc_target *r;
+
+	qla_setup("disabled", NULL);
+	r = fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	strcpy(r->initiators[r->n_initiators++], FC_I2);
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	r->n_initiators = 1;
+	tgt_sess(SESS_UP(FC_I2));
+	fab_fence_timeout = 0;
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_ASSERT(exists(QACL(FC_I2) "%s%s", "", ""));
+	return r;
+}
+
+/*
+ * Point to point: the revoked initiator going offline takes the link
+ * down. The degraded port still loses the dropped ACL whose session is
+ * gone, and nothing else.
+ */
+void test_qla_link_down_retires_acl(void)
+{
+	char	*log = NULL, *line;
+
+	qla_retained_i2();
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+
+	/* Still logged in, or unknown: kept */
+	tgt_sess(SESS_UP(FC_I2));
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	log = NULL;
+	del_file("debug/qla2xxx/qla2xxx_7/tgt_sess");
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	log = NULL;
+
+	/* Gone: the ACL alone is removed, the exit stays degraded */
+	tgt_sess(SESS_GONE(FC_I2) SESS_GONE(FC_I1));
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": host7: link Linkdown"),
+		    "%s", err);
+	for (line = log; line && *line; line = strchr(line, '\n') + 1)
+		TEST_CHECK_(!strncmp(line, "rmdir " QACL(FC_I2) "\n",
+				     strlen("rmdir " QACL(FC_I2) "\n")),
+			    "other change:\n%s", log);
+	TEST_CHECK_(strstr(log, "rmdir " QACL(FC_I2) "\n") != NULL, "%s", log);
+	free(log);
+	TEST_CHECK(!exists(QACL(FC_I2) "%s%s", "", ""));
+	TEST_CHECK(links_to(QACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	TEST_CHECK_(!strcmp(state_text(), "qla2xxx " FC_B "\n"),
+		    "state: %s", state_text());
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	qla_teardown();
+}
+
+/* Degraded for any other reason: nothing is removed, link or not */
+void test_qla_degraded_keeps_acl(void)
+{
+	char *log = NULL;
+
+	qla_retained_i2();
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	tgt_sess(SESS_GONE(FC_I2));
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "enabled\n");
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	log = NULL;
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "disabled\n");
+	/* Not owned (the state lost) */
+	put_state("");
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(strstr(err, "not owned"), "%s", err);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	log = NULL;
+	/* A stuck marker on the ACL */
+	put_state("qla2xxx " FC_B "\nin progress: qla2xxx/" FC_B "/tpgt_1 "
+		  FC_I2 " rmdir\n");
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	log = NULL;
+	/* A stuck marker on the TPG */
+	put_state("qla2xxx " FC_B "\nin progress: qla2xxx/" FC_B "/tpgt_1 - disable\n");
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(strstr(err, "fence stuck: disable"), "%s", err);
+	TEST_CHECK_(!strcmp(log, ""), "wrote:\n%s", log);
+	free(log);
+	TEST_CHECK(exists(QACL(FC_I2) "%s%s", "", ""));
+	qla_teardown();
+}
+
+/* remove with the initiators offline and the link down */
+void test_qla_remove_link_down(void)
+{
+	qla_retained_i2();
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	tgt_sess(SESS_GONE(FC_I1) SESS_GONE(FC_I2));
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("qla2xxx/" FC_B "%s%s", "", ""));
+	TEST_CHECK(access(state, F_OK) != 0);
 	qla_teardown();
 }
 
@@ -3541,6 +3655,9 @@ TEST_LIST = {
 	{ "qla_enable_policy", test_qla_enable_policy },
 	{ "qla_fence", test_qla_fence },
 	{ "qla_live_mappings", test_qla_live_mappings },
+	{ "qla_link_down_retires_acl", test_qla_link_down_retires_acl },
+	{ "qla_degraded_keeps_acl", test_qla_degraded_keeps_acl },
+	{ "qla_remove_link_down", test_qla_remove_link_down },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

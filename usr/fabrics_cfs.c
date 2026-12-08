@@ -1814,6 +1814,43 @@ static void state_dir(char *dir)
  * record ownership, load or drop the nftables filter (iSCSI), reconcile
  * each TPG
  */
+/*
+ * A port degraded by its link alone: leave it as it is, except remove the
+ * ACLs the plan dropped whose session is known to be gone (not unknown).
+ * On a point-to-point link the initiator going away takes the link down,
+ * and it would log in again to a kept ACL when it comes back; once the
+ * ACL is gone, generate_node_acls=0 turns it away. Their mapped LUNs,
+ * normally fenced already, are unlinked first: configfs refuses to remove
+ * an ACL holding mapped LUNs. Needs configfs only, no link.
+ */
+static void retire_acls(struct run *r, const struct fab_tpg_plan *pl)
+{
+	char		 tpg[PATHLEN], p[PATHLEN];
+	DIR		*d;
+	struct dirent	*e;
+
+	if (!r->ops->fence || !r->ops->session_present ||
+	    !is_owned(&r->o, pl->wwn_dir) ||
+	    mkpath(tpg, "%s/%s/%s/" TPG, cfs_root, r->ops->name, pl->wwn_dir) ||
+	    mkpath(p, "%s/acls", tpg) || !(d = opendir(p)))
+		return;
+	while ((e = readdir(d))) {
+		char name[256];
+
+		if (e->d_name[0] == '.' || find_acl(pl, e->d_name) ||
+		    marker_find(&r->o, tpg, e->d_name) >= 0)
+			continue;
+		snprintf(name, sizeof(name), "%s", e->d_name);
+		if (r->ops->session_present(tpg, name) != 0 ||
+		    fence_acl_luns(r, tpg, name, NULL))
+			continue;
+		/* Checked again right before: the window is this call */
+		if (r->ops->session_present(tpg, name) == 0)
+			rmdir_acl(r, tpg, name);
+	}
+	closedir(d);
+}
+
 static int apply_run(struct run *r, const struct fab_conf *conf,
 		     char *errbuf, size_t errlen)
 {
@@ -1898,11 +1935,14 @@ static int apply_run(struct run *r, const struct fab_conf *conf,
 		}
 	}
 
-	for (i = 0; i < r->n; i++)
-		if (!r->plan[i]->degraded &&
-		    apply_tpg_plan(r, r->plan[i], conf, nets != 0, errbuf,
-				   errlen))
+	for (i = 0; i < r->n; i++) {
+		if (r->plan[i]->link_down)
+			retire_acls(r, r->plan[i]);
+		else if (!r->plan[i]->degraded &&
+			 apply_tpg_plan(r, r->plan[i], conf, nets != 0, errbuf,
+					errlen))
 			return -1;
+	}
 
 	/* Narrow the filter to the ports still in use */
 	if (nets) {
@@ -1920,6 +1960,7 @@ static void degrade(struct fab_tpg_plan *pl, const char *fmt, ...)
 	va_list ap;
 
 	pl->degraded = 1;
+	pl->link_down = 0;
 	va_start(ap, fmt);
 	vsnprintf(pl->reason, sizeof(pl->reason), fmt, ap);
 	va_end(ap);
@@ -1998,7 +2039,8 @@ static void degrade_unowned(struct run *r)
 	for (i = 0; i < r->n; i++) {
 		struct fab_tpg_plan *pl = r->plan[i];
 
-		if (pl->degraded || r->ops->own_existing)
+		/* A down link still leaves configfs to check */
+		if ((pl->degraded && !pl->link_down) || r->ops->own_existing)
 			continue;
 		if (target_exists(r->ops, pl->wwn_dir) &&
 		    !is_owned(&r->o, pl->wwn_dir))
@@ -2166,7 +2208,7 @@ static const struct fabric_ops *fc_resolve(const char *wwn, char *driver,
 static void resolve_fc_plans(struct fab_tpgs *tpgs)
 {
 	char	driver[64];
-	int	i;
+	int	i, rc;
 
 	for (i = 0; i < tpgs->n; i++) {
 		struct fab_tpg_plan *pl = tpgs->plan[i];
@@ -2179,9 +2221,11 @@ static void resolve_fc_plans(struct fab_tpgs *tpgs)
 		if (!pl->ops)
 			pl->degraded = 1;
 		else if (pl->ops->check_port &&
-			 pl->ops->check_port(pl->wwn_dir, pl->reason,
-					     sizeof(pl->reason)))
+			 (rc = pl->ops->check_port(pl->wwn_dir, pl->reason,
+						   sizeof(pl->reason)))) {
 			pl->degraded = 1;
+			pl->link_down = rc > 0;
+		}
 	}
 }
 
@@ -2772,7 +2816,7 @@ static void status_fc(FILE *out, const struct fab_conf *conf, struct owned *o)
 	struct fab_tpgs	tpgs;
 	char		err[512], driver[64], reason[256], warn[512];
 	int		used[FAB_MAX_FC_FABRICS] = { 0 };
-	int		i, k, n = 0, known;
+	int		i, k, n = 0, known, rc;
 
 	if (fab_compile_tpgs(conf, &tpgs, err, sizeof(err))) {
 		fputs("\"error\":", out);
@@ -2796,10 +2840,10 @@ static void status_fc(FILE *out, const struct fab_conf *conf, struct owned *o)
 			continue;
 		pl->ops = fc_resolve(pl->wwn_dir, driver, sizeof(driver),
 				     &known, reason, sizeof(reason));
-		pl->degraded = !pl->ops ||
-			       (pl->ops->check_port &&
-				pl->ops->check_port(pl->wwn_dir, reason,
-						    sizeof(reason)));
+		rc = pl->ops && pl->ops->check_port ?
+		     pl->ops->check_port(pl->wwn_dir, reason, sizeof(reason)) : 0;
+		pl->degraded = !pl->ops || rc;
+		pl->link_down = rc > 0;
 		snprintf(pl->reason, sizeof(pl->reason), "%s", reason);
 		if (pl->ops) {
 			for (k = 0; fab_fc_fabrics[k]; k++)
@@ -3204,7 +3248,8 @@ static int qla_mode_check(const char *host, char *reason, size_t len)
 
 /*
  * A port in target-only mode has no link until its target is enabled, so
- * a down link degrades the port only once this tool's TPG is enabled on it
+ * a down link degrades the port only once this tool's TPG is enabled on
+ * it, and then as link-only (1)
  */
 static int qla_check_port(const char *wwn, char *reason, size_t len)
 {
@@ -3225,7 +3270,7 @@ static int qla_check_port(const char *wwn, char *reason, size_t len)
 	if (!strcmp(v, "Online"))
 		return 0;
 	snprintf(reason, len, "%s: link %s", host, v);
-	return -1;
+	return 1;
 }
 
 /*
