@@ -453,6 +453,7 @@ sed -i 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{dkms_version}"/' \
 %dir %{_datadir}/mhvtl
 %{_datadir}/mhvtl/*
 %exclude %{_datadir}/mhvtl/fabrics.conf.sample
+%exclude %{_datadir}/mhvtl/qla2xxx-target.conf.sample
 %{_systemdgeneratordir}/mhvtl-device-conf-generator
 %{_unitdir}/mhvtl-load-modules.service
 %{_unitdir}/mhvtl-bay-monitor.service
@@ -487,6 +488,7 @@ sed -i 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{dkms_version}"/' \
 # A sample only: mhvtl-fabrics.service does nothing until the administrator
 # writes /etc/mhvtl/fabrics.conf, which names the initiators allowed in.
 %{_datadir}/mhvtl/fabrics.conf.sample
+%{_datadir}/mhvtl/qla2xxx-target.conf.sample
 
 %files -n mhvtl-dkms
 %{_usrsrc}/mhvtl-%{dkms_version}

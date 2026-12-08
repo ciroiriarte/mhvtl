@@ -81,12 +81,43 @@ exists, whether CHAP is set, and whether it is logged in. Secrets are never
 printed. With Allowed network, \fBallowed_networks\fR lists them and
 \fBfirewall_loaded\fR tells whether the table is loaded (\fBnull\fR when
 \fBnft\fR cannot tell).
-With FC records, a second line holds the FC object: \fBports\fR, each with
-its fabric (\fBnull\fR when no supported driver runs it), whether its
-target exists and is enabled, its LUNs, and per initiator whether its ACL
-exists, whether it is logged in and its \fBlun\fR/\fBtpg_lun\fR pairs;
-\fBstale\fR lists ports an earlier \fBapply\fR created that are no longer
-configured. A file with only FC records prints only that line.
+This is schema 1, with \fBfabric\fR set to \fBiscsi\fR.
+.IP
+With any FC record the object is schema 2 instead: \fB"schema":2\fR, the
+iSCSI members above (\fBtargets\fR empty without iSCSI records), and:
+.RS
+.TP
+.B fc_targets
+Each FC target record: \fBid\fR, \fBports\fR, \fBlun_base\fR and
+\fBinitiators\fR.
+.TP
+.B ports
+Each FC port: \fBwwpn\fR; \fBfabric\fR and \fBdriver\fR (\fBfabric\fR
+is \fBnull\fR when no supported driver runs the port); its \fBhost\fR,
+\fBlink_state\fR and \fBspeed\fR from \fI/sys/class/fc_host\fR;
+\fBdegraded_reason\fR, why \fBapply\fR would leave the port alone
+(\fBnull\fR if it wouldn't); \fBfc_tape\fR; \fBexperimental\fR;
+the target's \fBrtpi\fR, \fBpresent\fR, \fBenabled\fR,
+\fBgenerate_node_acls\fR, \fBcache_dynamic_acls\fR and
+\fBdemo_mode_login_only\fR; \fBfence_stuck\fR (see \fBFIBRE CHANNEL\fR);
+its \fBluns\fR as for iSCSI; and \fBacls\fR: each configured initiator,
+plus ACLs still there that the configuration dropped, with
+\fBconfigured\fR, \fBpresent\fR, \fBlogged_in\fR (\fBnull\fR when the
+driver can't tell), \fBacl_retained\fR (why a dropped ACL is still there:
+\fBsession active\fR, \fBsession unknown\fR, or \fBpending\fR for the
+next \fBapply\fR), \fBfence_stuck\fR and \fBmapped_luns\fR, its
+\fBmapped_lun\fR/\fBtpg_lun\fR pairs.
+.TP
+.B fc_stale
+Ports an earlier \fBapply\fR created that are no longer configured, with
+their \fBfabric\fR and \fBwwpn\fR.
+.TP
+.B warnings
+Warnings about the fabrics in use, such as an old kernel.
+.RE
+.IP
+\fItests/fabrics-status.schema.json\fR in the source tree is the JSON
+Schema of both.
 .SH OPTIONS
 .TP
 .BI \-c " file"
@@ -163,6 +194,44 @@ backstores are free for the handler however the sessions go. Where the
 fabric can end sessions it then disables the target, removes the ACLs once
 their sessions are gone and then the target; otherwise ACLs of initiators
 still logged in are kept (exit 4).
+.PP
+\fBQLogic\fR (\fBqla2xxx\fR, exported through \fBtcm_qla2xxx\fR). Ports are
+used as targets only, in one of two \fBqla2xxx\fR module setups:
+\fBqlini_mode=disabled\fR, which makes every port a target, or
+\fBqlini_mode=dual\fR with the port's own
+\fI/sys/class/scsi_host/host\fIN\fI/qlini_mode\fR set to \fBdisabled\fR,
+which lets other ports of the host stay initiators. \fBenabled\fR
+(initiator only), \fBexclusive\fR (switches the port to target when a
+target is enabled) and \fBdual\fR with the port's own mode anything but
+\fBdisabled\fR are refused, the port degraded: in each the port keeps or
+can take the initiator role, and a role change resets the adapter.
+\fI/usr/share/mhvtl/qla2xxx-target.conf.sample\fR is a \fBmodprobe.d\fR(5)
+example. \fBqla2xxx\fR is in the initrd, so rebuild it after the change
+(\fBupdate-initramfs \-u\fR, \fBdracut \-f\fR) and reboot.
+A port has no link in this mode until its target is enabled; once it is,
+a link that isn't \fBOnline\fR degrades the port.
+\fBtcm_qla2xxx\fR creates targets in demo mode, where any initiator may log
+in; \fBapply\fR sets \fBgenerate_node_acls=0\fR and
+\fBcache_dynamic_acls=0\fR and reads them back before it links a LUN.
+\fBlogged_in\fR comes from the driver's session list,
+\fI/sys/kernel/debug/qla2xxx/qla2xxx_\fIN\fI/tgt_sess\fR; without
+debugfs it is unknown, and an ACL whose session is unknown is kept as if
+logged in. FC-Tape (\fBql2xtgt_tape_enable\fR, Linux 6.19 and later) is
+shown as \fBfc_tape\fR.
+.PP
+Kernels for \fBtcm_qla2xxx\fR:
+.TP
+.B 7.0 and later
+Supported. \fBremove\fR writes \fBenable=0\fR to end the sessions, then
+removes the ACLs.
+.TP
+.B 6.x
+Works, but a target toggle hung in \fBtcm_qla2xxx_free_session\fR() on
+6.12, so \fBremove\fR doesn't write \fBenable=0\fR and keeps the empty
+ACLs of initiators still logged in; \fBstatus\fR warns.
+.TP
+.B EL9 (5.14)
+No FC target modules are built.
 .PP
 Before each of these steps a marker \fBin progress:\fR is written to the
 state file and dropped when the step returns. A marker found later means a

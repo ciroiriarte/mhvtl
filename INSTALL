@@ -239,6 +239,27 @@ network stalls, raise node.conn[0].timeo.noop_out_interval and
 noop_out_timeout for this target (mhvtl-fabrics sets the target side's
 Data-Out timeout to 30 s).
 
+Export over Fibre Channel:
+--------------------------
+QLogic HBAs (qla2xxx, through tcm_qla2xxx) can export the same devices to FC
+initiators. Put the ports in target mode first:
+/usr/share/mhvtl/qla2xxx-target.conf.sample is a modprobe.d example; rebuild
+the initrd (update-initramfs -u, or dracut -f) and reboot. Then add an FC
+record listing the ports and an "FC target" record per library with its
+initiator WWPNs to fabrics.conf (see fabrics.conf(5)), run
+"mhvtl-fabrics check", and restart mhvtl.target.
+
+	Kernel                 tcm_qla2xxx
+	7.0 and later          supported
+	6.x                    works; remove keeps ACLs of logged-in initiators
+	                       (a target toggle hung on 6.12), status warns
+	EL9 5.14               no FC target modules
+
+A port that can't be used (missing, offline once enabled, not in target
+mode, or holding a target mhvtl-fabrics didn't create) is reported and left
+alone while the others are exported: mhvtl-fabrics exits 4 and the unit
+stays active. "mhvtl-fabrics adopt <wwpn>" takes over an existing target.
+
 Test:
 Note: Make sure the 'mtx' & 'lsscsi' utilities are installed
 The virtual devices are attached to HBA #5 in this example.
