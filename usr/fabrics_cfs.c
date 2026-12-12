@@ -1861,6 +1861,31 @@ static void retire_acls(struct run *r, const struct fab_tpg_plan *pl)
 	closedir(d);
 }
 
+/*
+ * A target-only port has no link until its TPG is enabled, so the check
+ * before apply passes a down link on a TPG this run enabled. Check again,
+ * giving the link fab_link_wait seconds to come up; still down: degraded
+ * by its link, as the next apply would see it.
+ */
+static void recheck_link(const struct fabric_ops *ops, struct fab_tpg_plan *pl)
+{
+	const struct timespec	tick = { 0, 100 * 1000 * 1000 };
+	time_t			deadline = now() + fab_link_wait;
+	char			reason[sizeof(pl->reason)];
+
+	if (!ops->check_port)
+		return;
+	while (ops->check_port(pl->wwn_dir, reason, sizeof(reason)) == 1) {
+		if (now() >= deadline) {
+			pl->degraded = 1;
+			pl->link_down = 1;
+			memcpy(pl->reason, reason, sizeof(pl->reason));
+			return;
+		}
+		nanosleep(&tick, NULL);
+	}
+}
+
 static int apply_run(struct run *r, const struct fab_conf *conf,
 		     char *errbuf, size_t errlen)
 {
@@ -1948,10 +1973,12 @@ static int apply_run(struct run *r, const struct fab_conf *conf,
 	for (i = 0; i < r->n; i++) {
 		if (r->plan[i]->link_down)
 			retire_acls(r, r->plan[i]);
-		else if (!r->plan[i]->degraded &&
-			 apply_tpg_plan(r, r->plan[i], conf, nets != 0, errbuf,
-					errlen))
-			return -1;
+		else if (!r->plan[i]->degraded) {
+			if (apply_tpg_plan(r, r->plan[i], conf, nets != 0,
+					   errbuf, errlen))
+				return -1;
+			recheck_link(ops, r->plan[i]);
+		}
 	}
 
 	/* Narrow the filter to the ports still in use */

@@ -388,8 +388,9 @@ extern char fab_kernel_release[64];
 /* Firmware directory, normally /lib/firmware: efct's update images */
 extern char fab_firmware_root[512];
 /*
- * Seconds apply waits for an efct port's link after enabling its target
- * (FAB_LINK_WAIT)
+ * Seconds apply waits for an FC port's link after enabling its target
+ * (FAB_LINK_WAIT). efct's enable fails if it stays down; on other
+ * fabrics the port is degraded
  */
 #define FAB_LINK_WAIT		10
 extern int fab_link_wait;
