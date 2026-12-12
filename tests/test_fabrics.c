@@ -3526,11 +3526,16 @@ void test_qla_link(void)
 	char	reason[256];
 
 	qla_setup("disabled", NULL);
+	fab_link_wait = 0;
 	/* No link before the target is enabled: not degraded */
 	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
 	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == 0);
 	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
-	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	/* Enabled by this apply, link still down after the wait: exit 4 */
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 1, "%s", err);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": host7: link Linkdown"),
+		    "%s", err);
+	TEST_CHECK(links_to(QACL(FC_I1) "/lun_1/lun%s%s", "", "", "lun_11"));
 	/* Enabled, link down: degraded by its link (1), left alone, exit 4 */
 	TEST_CHECK(fabric_qla2xxx.check_port(FC_B, reason, sizeof(reason)) == 1);
 	TEST_CHECK_(!strcmp(reason, "host7: link Linkdown"), "%s", reason);
@@ -3541,6 +3546,61 @@ void test_qla_link(void)
 	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
 	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
 	qla_teardown();
+}
+
+/*
+ * The port's link stays down after the TPG this apply created is enabled
+ * (VM 159 V2 step 5: systemctl restart with the initiator port down). The
+ * target is applied in full, and the run is degraded by the link (exit 4)
+ * instead of succeeding; once the link is up the same apply returns 0.
+ */
+void test_qla_link_down_after_enable(void)
+{
+	char *log = NULL;
+
+	qla_setup("disabled", NULL);
+	fab_link_wait = 0;
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_B ": host7: link Linkdown"),
+		    "%s", err);
+	TEST_CHECK_(strstr(log, "write " QTPG "/enable 1\n") != NULL, "%s", log);
+	free(log);
+	TEST_CHECK(links_to(QACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	TEST_CHECK_(!strcmp(state_text(), "qla2xxx " FC_B "\n"),
+		    "state: %s", state_text());
+	put_file("sys/class/fc_host/host7/port_state", "Online\n");
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 0);
+	qla_teardown();
+}
+
+static int fakefc_b_link_down(const char *wwn, char *reason, size_t len)
+{
+	if (strcmp(wwn, FC_B))
+		return 0;
+	snprintf(reason, len, "link Linkdown");
+	return 1;
+}
+
+/* A target another tool makes while apply runs stays "not owned" when the
+ * link of its port is down too */
+void test_late_foreign_target_link_down(void)
+{
+	struct fabric_ops ops = fabric_fakefc;
+
+	fake_setup();
+	plan_fc();
+	ops.check_port = fakefc_b_link_down;
+	fab_link_wait = 0;
+	fakefc_race = FC_B;
+	TEST_CHECK(fab_apply(&ops, &conf, err, sizeof(err)) == 1);
+	fakefc_race = NULL;
+	TEST_CHECK_(strstr(err, FC_B ": not owned") != NULL, "error: %s", err);
+	TEST_CHECK_(!strstr(err, "Linkdown"), "error: %s", err);
+	TEST_CHECK(!exists("fakefc/%s/tpgt_1%s", FC_B, ""));
+	fake_teardown();
 }
 
 void test_qla_apply_tpg(void)
@@ -4313,6 +4373,8 @@ TEST_LIST = {
 	{ "qla_valid_wwn", test_qla_valid_wwn },
 	{ "qla_modes", test_qla_modes },
 	{ "qla_link", test_qla_link },
+	{ "qla_link_down_after_enable", test_qla_link_down_after_enable },
+	{ "late_foreign_target_link_down", test_late_foreign_target_link_down },
 	{ "qla_apply_tpg", test_qla_apply_tpg },
 	{ "qla_session_present", test_qla_session_present },
 	{ "qla_enable_policy", test_qla_enable_policy },
