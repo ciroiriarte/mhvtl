@@ -8,6 +8,7 @@
  * remove  remove every target this tool created
  * status  JSON status on stdout, for scripts and mhvtl-control
  * adopt   take over the existing target of an FC port
+ * fc-prepare  print how to make FC ports target ports (changes nothing)
  *
  * The backstores belong to mhvtl_tcmu_handler; this tool only links LUNs to
  * them. See mhvtl-fabrics(1) and fabrics.conf(5).
@@ -33,7 +34,8 @@ static void usage(const char *prog)
 	fprintf(stderr,
 		"Usage: %s [-c fabrics.conf] [-d device.conf] [-w seconds] [-f]\n"
 		"          [--fence-timeout seconds] [--force-clear wwpn acl]\n"
-		"          check|apply|remove|status|adopt wwpn\n"
+		"          check|apply|remove|status|adopt wwpn|\n"
+		"          fc-prepare [--port wwpn]...\n"
 		"  -c FILE  fabric configuration (default " MHVTL_CONFIG_PATH "/fabrics.conf)\n"
 		"  -d FILE  device configuration (default " MHVTL_CONFIG_PATH "/device.conf)\n"
 		"  -w SECS  apply: wait this long for the TCMU backstores\n"
@@ -45,7 +47,10 @@ static void usage(const char *prog)
 		"           before removing its fenced ACL (default 30)\n"
 		"  --force-clear WWPN ACL\n"
 		"           apply, remove: drop the fence marker of this port and\n"
-		"           ACL (\"-\" for the port's TPG) and reconcile it again\n",
+		"           ACL (\"-\" for the port's TPG) and reconcile it again\n"
+		"  --port WWPN\n"
+		"           fc-prepare: this port instead of the FC record's,\n"
+		"           repeatable\n",
 		prog);
 }
 
@@ -267,6 +272,58 @@ static int lock_state(void)
 	return fd;
 }
 
+/*
+ * fc-prepare: the ports of the FC record, or those given with --port. Only
+ * fabrics.conf is read; with --port it may be missing. 0, 1 error, 2
+ * refused (incomplete discovery).
+ */
+static int fc_prepare(const char *conf_path, struct fab_conf *conf,
+		      const char (*ports)[FAB_WWN_MAX], int n_ports)
+{
+	char	(*listed)[FAB_WWN_MAX];
+	char	 err[512] = "";
+	FILE	*fp;
+	int	 n_listed, ret;
+
+	fp = fopen(conf_path, "re");
+	if (!fp && !(errno == ENOENT && n_ports)) {
+		fprintf(stderr, "cannot open %s: %s\n", conf_path, strerror(errno));
+		return 1;
+	}
+	if (fp && (fab_conf_parse(fp, conf, err, sizeof(err)) ||
+		   check_conf_file(fp, conf_path, conf))) {
+		if (err[0])
+			fprintf(stderr, "%s: %s\n", conf_path, err);
+		fclose(fp);
+		return 1;
+	}
+	if (fp)
+		fclose(fp);
+	if (!n_ports && !conf->n_fc_ports) {
+		fprintf(stderr, "%s has no FC record; name the ports with --port\n",
+			conf_path);
+		return 1;
+	}
+	/* The ports mhvtl-fabrics may use: the FC record's and --port's */
+	listed = calloc(FAB_MAX_FC_PORTS * 2, sizeof(*listed));
+	if (!listed)
+		return 1;
+	memcpy(listed, conf->fc_ports, conf->n_fc_ports * sizeof(*listed));
+	memcpy(listed + conf->n_fc_ports, ports, n_ports * sizeof(*ports));
+	n_listed = conf->n_fc_ports + n_ports;
+	ret = fab_fc_prepare(stdout, n_ports ? ports :
+			     (const char (*)[FAB_WWN_MAX])conf->fc_ports,
+			     n_ports ? n_ports : conf->n_fc_ports,
+			     (const char (*)[FAB_WWN_MAX])listed, n_listed,
+			     err, sizeof(err));
+	free(listed);
+	if (ret == 2)
+		fprintf(stderr, "fc-prepare refused: %s\n", err);
+	else if (ret)
+		fprintf(stderr, "fc-prepare failed%s%s\n", err[0] ? ": " : "", err);
+	return ret == 2 ? 2 : ret ? 1 : 0;
+}
+
 int main(int argc, char *argv[])
 {
 	char		 conf_path[512] = MHVTL_CONFIG_PATH "/fabrics.conf";
@@ -274,10 +331,12 @@ int main(int argc, char *argv[])
 	char		 err[4096] = "";
 	const char	*cmd, *env;
 	struct fab_conf	*conf;
-	int		 opt, n, ret = 0, lock = -1, nargs = 1;
+	int		 opt, n, ret = 0, lock = -1, nargs = 1, n_ports = 0;
+	char		 ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
 	static const struct option longopts[] = {
 		{ "fence-timeout", required_argument, NULL, 'T' },
 		{ "force-clear", required_argument, NULL, 'C' },
+		{ "port", required_argument, NULL, 'P' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -308,6 +367,15 @@ int main(int argc, char *argv[])
 					 sizeof(fab_force_clear_acl), "%s",
 					 argv[optind]);
 			optind++;
+			break;
+		case 'P':
+			if (n_ports == FAB_MAX_FC_PORTS ||
+			    fab_fc_wwn(optarg, ports[n_ports])) {
+				fprintf(stderr, "--port takes a port WWPN, at most %d times\n",
+					FAB_MAX_FC_PORTS);
+				return 1;
+			}
+			n_ports++;
 			break;
 		case 'c':
 			snprintf(conf_path, sizeof(conf_path), "%s", optarg);
@@ -341,6 +409,10 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 	cmd = argv[optind];
+	if (n_ports && strcmp(cmd, "fc-prepare")) {
+		usage(argv[0]);
+		return 1;
+	}
 
 	/*
 	 * Test hooks: point the engine at a plain directory. Never as root, so
@@ -368,6 +440,9 @@ int main(int argc, char *argv[])
 		env = getenv("MHVTL_KERNEL_RELEASE");
 		if (env)
 			snprintf(fab_kernel_release, sizeof(fab_kernel_release), "%s", env);
+		env = getenv("MHVTL_PREP_ROOT");
+		if (env)
+			snprintf(fab_prep_root, sizeof(fab_prep_root), "%s", env);
 	}
 
 	conf = calloc(1, sizeof(*conf));
@@ -421,6 +496,9 @@ int main(int argc, char *argv[])
 			fprintf(stderr, "adopt failed: %s\n", err);
 			ret = 1;
 		}
+	} else if (!strcmp(cmd, "fc-prepare")) {
+		ret = fc_prepare(conf_path, conf,
+				 (const char (*)[FAB_WWN_MAX])ports, n_ports);
 	} else if (!strcmp(cmd, "status")) {
 		if (load(conf_path, dev_path, conf, 1))
 			ret = 1;

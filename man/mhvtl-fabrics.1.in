@@ -6,6 +6,10 @@ mhvtl-fabrics \- export mhvtl devices to remote initiators over iSCSI
 [\fB\-c\fR \fIfabrics.conf\fR] [\fB\-d\fR \fIdevice.conf\fR] [\fB\-w\fR \fIseconds\fR]
 [\fB\-f\fR]
 \fBcheck\fR|\fBapply\fR|\fBremove\fR|\fBstatus\fR|\fBadopt\fR \fIwwpn\fR
+.br
+.B mhvtl-fabrics
+[\fB\-c\fR \fIfabrics.conf\fR] [\fB\-\-port\fR \fIwwpn\fR]...
+\fBfc-prepare\fR
 .SH DESCRIPTION
 With the TCMU backend, \fBmhvtl_tcmu_handler\fR creates a LIO user backstore
 for every library and drive (\fBcore/user_0/lib\fIID\fR and
@@ -72,6 +76,47 @@ record of
 .BR fabrics.conf (5).
 Until then \fBapply\fR leaves it untouched and reports it degraded,
 \fBnot owned\fR.
+.TP
+.B fc-prepare
+Print what makes each FC port a target port, as described under
+\fBFIBRE CHANNEL\fR; executes and writes nothing. The ports are those of
+the \fBFC\fR record of
+.BR fabrics.conf (5),
+or those given with \fB\-\-port\fR (then the file may be missing);
+only fabrics.conf is read. For each port, sorted by WWPN and grouped by
+driver, it prints the fc_host, PCI function, PCI ID and bound driver,
+whether the port is \fBready\fR, and the disks, partitions, dm maps, LVM
+volumes and mounts behind its SCSI host (\fBin use\fR), which a mode or
+driver change takes away. Then the commands:
+.RS
+.IP \(bu 2
+\fBqla2xxx\fR: the \fBmodprobe.d\fR(5) line, \fBqlini_mode=disabled\fR
+when every \fBqla2xxx\fR port of the host is in the \fBFC\fR record or
+\fB\-\-port\fR, else \fBqlini_mode=dual\fR and the per-host
+\fBqlini_mode\fR write for each target port (a host already in dual mode
+needs only that write); \fBql2xtgt_tape_enable=1\fR on Linux 6.19 and
+later; the initrd rebuild; and \fBmodprobe tcm_qla2xxx\fR when it is not
+loaded.
+.IP \(bu
+\fBefct\fR: for a port of an \fBlpfc\fR function with PCI ID
+\fB10df:e300\fR, the \fBudev\fR(7) rule of
+\fIefct-target.rules.sample\fR for its PCI address, \fBefct\fR in the
+initrd modules (\fI/etc/initramfs-tools/modules\fR, or
+\fBadd_drivers\fR in \fI/etc/dracut.conf.d\fR), the initrd rebuild and
+the commands that move the port now. It says when \fBefct.ko\fR is not
+under \fIkernel/\fR (DKMS, \fIupdates/\fR): the initrd then loads the
+in-tree copy unless efct is in its modules list. The firmware warning as
+in \fBcheck\fR.
+.RE
+.IP
+The initrd tool follows \fI/etc/os-release\fR: \fBupdate-initramfs \-u\fR
+on Debian, Ubuntu and Proxmox VE, \fBdracut \-f\fR on RHEL and its
+rebuilds, Fedora and SUSE; both otherwise. Notes cover the kernel: below
+7.0 (\fBtcm_qla2xxx\fR \fBremove\fR), below 6.19 (no FC-Tape), and a
+kernel without \fBtcm_qla2xxx\fR (EL9, see \fBFIBRE CHANNEL\fR).
+A port whose WWPN no fc_host has, or whose chain (SCSI host, PCI
+function, driver, PCI ID) can't be read, refuses the whole run with exit
+2 and prints nothing.
 .TP
 .B status
 Print the state of each configured target as one JSON object: whether it
@@ -148,6 +193,10 @@ For \fBapply\fR and \fBremove\fR: drop the fence marker of FC port
 \fIwwpn\fR and ACL
 \fIacl\fR (\fB\-\fR for the port's target itself) and reconcile it again.
 Only once the step it names is known to have ended.
+.TP
+.BI \-\-port " wwpn"
+For \fBfc-prepare\fR: this port instead of those of the \fBFC\fR
+record, repeatable, up to 16.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -156,6 +205,9 @@ initiator was still logged in (\fBacl_retained\fR in \fBstatus\fR).
 .TP
 .B 1
 Failure. \fBapply\fR stops at the first error.
+.TP
+.B 2
+\fBfc-prepare\fR refused: discovery of a port was incomplete.
 .TP
 .B 3
 \fBapply\fR refused, changing nothing, to keep persistent reservation
@@ -214,7 +266,8 @@ target is enabled) and \fBdual\fR with the port's own mode anything but
 can take the initiator role, and a role change resets the adapter.
 \fI/usr/share/mhvtl/qla2xxx-target.conf.sample\fR is a \fBmodprobe.d\fR(5)
 example. \fBqla2xxx\fR is in the initrd, so rebuild it after the change
-(\fBupdate-initramfs \-u\fR, \fBdracut \-f\fR) and reboot.
+(\fBupdate-initramfs \-u\fR, \fBdracut \-f\fR) and reboot;
+\fBfc-prepare\fR prints the lines for the listed ports.
 A port has no link in this mode until its target is enabled; once it is,
 a link that isn't \fBOnline\fR degrades the port, also right after
 \fBapply\fR enabled it (after waiting up to 10 seconds for the link).
@@ -244,7 +297,9 @@ Works, but a target toggle hung in \fBtcm_qla2xxx_free_session\fR() on
 ACLs of initiators still logged in; \fBstatus\fR warns.
 .TP
 .B EL9 (5.14)
-No FC target modules are built.
+No FC target modules are built. Build \fBtcm_qla2xxx\fR as a kmod from
+the source RPM of the running kernel, with
+\fBCONFIG_TCM_QLA2XXX=m\fR.
 .PP
 \fBEmulex\fR (\fBefct\fR), experimental: \fBstatus\fR shows
 \fBexperimental\fR for its ports. \fBefct\fR claims only PCI IDs
@@ -257,7 +312,8 @@ that sets it and loads \fBefct\fR (the function's modalias names only
 one port, so one card can have \fBefct\fR and \fBlpfc\fR ports. At probe
 \fBefct\fR flashes \fI/lib/firmware/unknown.grp\fR (or
 \fILPE31004.grp\fR, \fILPE36000.grp\fR) into the adapter when its revision
-differs; \fBcheck\fR and \fBstatus\fR warn while such a file exists.
+differs; \fBcheck\fR, \fBstatus\fR and \fBfc-prepare\fR warn while
+such a file exists.
 .IP \(bu 2
 \fBefct\fR runs one target port group per port, and a second one takes the
 port from the first: a port with any TPG but \fBtpgt_1\fR is degraded and

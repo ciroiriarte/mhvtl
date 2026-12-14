@@ -4286,6 +4286,332 @@ void test_efct_mixed_qla(void)
 	qla_teardown();
 }
 
+/* ---- fc-prepare (print mode) ---- */
+
+#define OS_DEBIAN	"PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n"
+#define OS_ROCKY	"NAME=\"Rocky Linux\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\nPRETTY_NAME=\"Rocky Linux 9.5 (Blue Onyx)\"\n"
+#define REL		"7.3.4-1-pve"
+#define MODDEP		"lib/modules/" REL "/modules.dep"
+#define MODDEP_INTREE	"kernel/drivers/scsi/qla2xxx/tcm_qla2xxx.ko: kernel/drivers/scsi/qla2xxx/qla2xxx.ko\nkernel/drivers/scsi/elx/efct.ko: kernel/drivers/target/target_core_mod.ko\n"
+
+/* The PCI ID of the fake function under host (fake_fc_host()'s naming) */
+static void prep_pci_id(const char *host, const char *vendor, const char *device)
+{
+	char rel[256];
+
+	snprintf(rel, sizeof(rel), "sys/devices/pci0000:00/0000:0%c:00.0/vendor",
+		 host[4]);
+	put_file(rel, vendor);
+	snprintf(rel, sizeof(rel), "sys/devices/pci0000:00/0000:0%c:00.0/device",
+		 host[4]);
+	put_file(rel, device);
+}
+
+/* The fake root as fc-prepare reads it: os-release and modules.dep */
+static void prep_root(const char *os, const char *moddep)
+{
+	snprintf(fab_prep_root, sizeof(fab_prep_root), "%s", root);
+	snprintf(fab_firmware_root, sizeof(fab_firmware_root), "%s/firmware",
+		 root);
+	strcpy(fab_kernel_release, REL);
+	if (os)
+		put_file("etc/os-release", os);
+	put_file(MODDEP, moddep);
+}
+
+/* host7 FC_B under qla2xxx, PCI 1077:2031, and the fake root */
+static void prep_qla(const char *mode, const char *hmode, const char *os)
+{
+	qla_setup(mode, hmode);
+	prep_pci_id("host7", "0x1077\n", "0x2031\n");
+	prep_root(os, MODDEP_INTREE);
+}
+
+/* host9 FC_E under driver (lpfc or efct), PCI 10df:e300, and the fake root */
+static void prep_efct(const char *driver, const char *os, const char *moddep)
+{
+	fc_setup();
+	fake_fc_host("host9", FC_E, driver);
+	prep_pci_id("host9", "0x10df\n", "0xe300\n");
+	prep_root(os, moddep);
+}
+
+static void prep_teardown(void)
+{
+	fab_prep_root[0] = '\0';
+	qla_teardown();
+}
+
+/* fab_fc_prepare() of ports[0..n), all of them listed: its output */
+static int prep_run(const char (*ports)[FAB_WWN_MAX], int n, char **text)
+{
+	size_t	 len = 0;
+	FILE	*fp;
+	int	 rc;
+
+	*text = NULL;
+	fp = open_memstream(text, &len);
+	TEST_ASSERT(fp != NULL);
+	err[0] = '\0';
+	rc = fab_fc_prepare(fp, ports, n, ports, n, err, sizeof(err));
+	fclose(fp);
+	return rc;
+}
+
+static void prep_expect(const char (*ports)[FAB_WWN_MAX], int n,
+			const char *want)
+{
+	char	*out;
+	int	 rc = prep_run(ports, n, &out);
+
+	TEST_CHECK_(rc == 0, "rc %d: %s", rc, err);
+	TEST_CHECK_(!strcmp(out, want), "got:\n%s\nwant:\n%s", out, want);
+	free(out);
+}
+
+static const char PORTS_B[][FAB_WWN_MAX] = { FC_B };
+static const char PORTS_E[][FAB_WWN_MAX] = { FC_E };
+
+/* qla2xxx in initiator mode, every qla2xxx port listed: disabled */
+void test_prep_qla_disabled(void)
+{
+	prep_qla("enabled\n", NULL, OS_DEBIAN);
+	prep_expect(PORTS_B, 1,
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"qla2xxx (tcm_qla2xxx):\n"
+		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=enabled, not a target\n"
+		"  module options:\n"
+		"    echo 'options qla2xxx qlini_mode=disabled' > /etc/modprobe.d/qla2xxx-target.conf\n"
+		"    echo 'options qla2xxx ql2xtgt_tape_enable=1' >> /etc/modprobe.d/qla2xxx-target.conf\n"
+		"  qla2xxx loads from the initrd: rebuild it and reboot:\n"
+		"    update-initramfs -u\n"
+		"  tcm_qla2xxx is not loaded; mhvtl-fabrics.service loads it, or now:\n"
+		"    modprobe tcm_qla2xxx\n");
+	prep_teardown();
+}
+
+/*
+ * An unlisted qla2xxx sibling must stay initiator: dual plus the port's
+ * own mode. A host already in dual mode needs the per-host write only.
+ * Below 6.19 no FC-Tape line, a note instead; no tcm_qla2xxx built, and on
+ * EL9 how to get it.
+ */
+void test_prep_qla_dual(void)
+{
+	char *out;
+
+	prep_qla("enabled\n", NULL, OS_ROCKY);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	strcpy(fab_kernel_release, "5.14.0-503.el9.x86_64");
+	put_file("lib/modules/5.14.0-503.el9.x86_64/modules.dep",
+		 "kernel/drivers/scsi/qla2xxx/qla2xxx.ko.xz:\n");
+	prep_expect(PORTS_B, 1,
+		"kernel 5.14.0-503.el9.x86_64, Rocky Linux 9.5 (Blue Onyx): initrd by dracut\n"
+		"qla2xxx (tcm_qla2xxx):\n"
+		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=enabled, not a target\n"
+		"  module options:\n"
+		"    echo 'options qla2xxx qlini_mode=dual' > /etc/modprobe.d/qla2xxx-target.conf\n"
+		"  qla2xxx loads from the initrd: rebuild it and reboot:\n"
+		"    dracut -f\n"
+		"  dual, because " FC_C " (host8) must stay initiator (not in fabrics.conf FC or --port); after each boot, before mhvtl-fabrics apply runs:\n"
+		"    echo disabled > /sys/class/scsi_host/host7/qlini_mode\n"
+		"note: tcm_qla2xxx on kernel 5.14.0-503.el9.x86_64: below 7.0 remove doesn't disable the target (a toggle hung on 6.12, not on 7.x) and keeps the empty ACLs of initiators still logged in\n"
+		"note: FC-Tape (ql2xtgt_tape_enable) needs Linux 6.19 or later\n"
+		"note: tcm_qla2xxx is not built for kernel 5.14.0-503.el9.x86_64\n"
+		"note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
+	prep_teardown();
+
+	/* Already dual: the port's own mode only, no module change */
+	prep_qla("dual\n", "enabled", OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, ": qlini_mode=dual, host7 qlini_mode=enabled, not a target\n"
+			   "  after each boot, before mhvtl-fabrics apply runs:\n"
+			   "    echo disabled > /sys/class/scsi_host/host7/qlini_mode\n") &&
+		    !strstr(out, "modprobe.d"), "%s", out);
+	free(out);
+	prep_teardown();
+}
+
+/* A qla2xxx port in target mode, tcm_qla2xxx loaded: ready, nothing to do */
+void test_prep_qla_ready(void)
+{
+	prep_qla("disabled\n", NULL, OS_DEBIAN);
+	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
+	prep_expect(PORTS_B, 1,
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"qla2xxx (tcm_qla2xxx):\n"
+		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=disabled, ready\n");
+	prep_teardown();
+}
+
+#define EFCT_RULE_E	"    echo 'ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:09:00.0\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"' >> /etc/udev/rules.d/70-mhvtl-efct.rules\n"
+#define EFCT_MOVE_E	"  to move a port now, after stopping whatever uses it:\n" \
+	"    echo efct > /sys/bus/pci/devices/0000:09:00.0/driver_override\n" \
+	"    echo 0000:09:00.0 > /sys/bus/pci/drivers/lpfc/unbind\n" \
+	"    echo 0000:09:00.0 > /sys/bus/pci/drivers_probe\n"
+
+/* An LPe31000 function under lpfc: the udev rule, initrd, move commands */
+void test_prep_efct_lpfc(void)
+{
+	char *out;
+
+	prep_efct("lpfc", OS_DEBIAN, MODDEP_INTREE);
+	prep_expect(PORTS_E, 1,
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"efct (experimental):\n"
+		"  " FC_E " host9 0000:09:00.0 10df:e300 lpfc: not a target, move it to efct\n"
+		"  a udev rule sets driver_override at every boot and loads efct:\n"
+		EFCT_RULE_E
+		"  lpfc is in the initrd, so the rule and efct must be too; then rebuild it:\n"
+		"    echo efct >> /etc/initramfs-tools/modules\n"
+		"    update-initramfs -u\n"
+		EFCT_MOVE_E);
+	prep_teardown();
+
+	prep_efct("lpfc", OS_ROCKY, MODDEP_INTREE);
+	prep_expect(PORTS_E, 1,
+		"kernel " REL ", Rocky Linux 9.5 (Blue Onyx): initrd by dracut\n"
+		"efct (experimental):\n"
+		"  " FC_E " host9 0000:09:00.0 10df:e300 lpfc: not a target, move it to efct\n"
+		"  a udev rule sets driver_override at every boot and loads efct:\n"
+		EFCT_RULE_E
+		"  lpfc is in the initrd, so the rule and efct must be too; then rebuild it:\n"
+		"    echo 'add_drivers+=\" efct \"' > /etc/dracut.conf.d/mhvtl-efct.conf\n"
+		"    dracut -f\n"
+		EFCT_MOVE_E);
+	prep_teardown();
+
+	/* No os-release: both initrd tools */
+	prep_efct("lpfc", NULL, MODDEP_INTREE);
+	TEST_CHECK_(prep_run(PORTS_E, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, ", unknown distribution: initrd tool unknown, both are shown\n") &&
+		    strstr(out, "    # Debian, Ubuntu, Proxmox VE:\n    echo efct >> /etc/initramfs-tools/modules\n") &&
+		    strstr(out, "    # RHEL, Rocky, openSUSE:\n    dracut -f\n"), "%s", out);
+	free(out);
+	prep_teardown();
+}
+
+/* A port bound to efct: ready */
+void test_prep_efct_ready(void)
+{
+	prep_efct("efct", OS_DEBIAN, MODDEP_INTREE);
+	prep_expect(PORTS_E, 1,
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"efct (experimental):\n"
+		"  " FC_E " host9 0000:09:00.0 10df:e300 efct: ready\n");
+	prep_teardown();
+}
+
+/*
+ * efct.ko from updates/ (DKMS): initramfs-tools adds kernel/drivers/scsi
+ * by path, so without efct in its modules file the initrd loads the
+ * in-tree copy (VM 159, 2026-12-14)
+ */
+void test_prep_efct_updates(void)
+{
+	char *out;
+
+	prep_efct("efct", OS_DEBIAN,
+		  "updates/dkms/efct.ko.xz: kernel/drivers/target/target_core_mod.ko\n");
+	TEST_CHECK_(prep_run(PORTS_E, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  efct for kernel " REL " is updates/dkms/efct.ko.xz, outside kernel/: list efct in the initrd modules (above), or the initrd loads the in-tree efct\n")
+		    != NULL, "%s", out);
+	free(out);
+	prep_teardown();
+}
+
+/* An efct update image in /lib/firmware: the flash warning */
+void test_prep_efct_firmware(void)
+{
+	char *out;
+
+	prep_efct("lpfc", OS_DEBIAN, MODDEP_INTREE);
+	put_file("firmware/LPE31004.grp", "x");
+	TEST_CHECK_(prep_run(PORTS_E, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  warning: efct: ") &&
+		    strstr(out, "/firmware/LPE31004.grp exists: efct flashes it"),
+		    "%s", out);
+	free(out);
+	prep_teardown();
+}
+
+/* Incomplete discovery is refused (exit 2) and prints nothing */
+void test_prep_refused(void)
+{
+	static const char ports[][FAB_WWN_MAX] = { FC_E, FC_I1 };
+	char p[1024], *out;
+
+	/* The PCI function's driver link can't be read */
+	prep_efct("lpfc", OS_DEBIAN, MODDEP_INTREE);
+	snprintf(p, sizeof(p), "%s/sys/devices/pci0000:00/0000:09:00.0/driver",
+		 root);
+	TEST_ASSERT(unlink(p) == 0);
+	TEST_CHECK(prep_run(PORTS_E, 1, &out) == 2);
+	TEST_CHECK_(!strcmp(err, FC_E ": cannot read the driver of PCI function 0000:09:00.0: No such file or directory"),
+		    "%s", err);
+	TEST_CHECK_(!*out, "%s", out);
+	free(out);
+	prep_teardown();
+
+	/* A WWPN no fc_host has, after one that is fine */
+	prep_efct("efct", OS_DEBIAN, MODDEP_INTREE);
+	TEST_CHECK(prep_run(ports, 2, &out) == 2);
+	TEST_CHECK_(!strcmp(err, FC_I1 ": no FC host has this port name"),
+		    "%s", err);
+	TEST_CHECK_(!*out, "%s", out);
+	free(out);
+	prep_teardown();
+
+	/*
+	 * A qla2xxx port needs a module-wide change, and the driver of another
+	 * fc_host can't be read: whether disabled would turn it into a target
+	 * is unknown. Refused after the port was discovered, still silent.
+	 */
+	prep_qla("enabled\n", NULL, OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	snprintf(p, sizeof(p), "%s/sys/devices/pci0000:00/0000:08:00.0/driver",
+		 root);
+	TEST_ASSERT(unlink(p) == 0);
+	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 2);
+	TEST_CHECK_(strstr(err, "host8: cannot read its port name and driver") != NULL,
+		    "%s", err);
+	TEST_CHECK_(!*out, "%s", out);
+	free(out);
+	prep_teardown();
+}
+
+/* Disks, partitions, dm maps and mounts behind the port's SCSI host */
+void test_prep_holders(void)
+{
+	const char *lun = "sys/devices/pci0000:00/0000:07:00.0/host7/rport-7:0-0/target7:0:0/7:0:0:0/block/sdb";
+	char rel[512], *out;
+
+	prep_qla("enabled\n", NULL, OS_DEBIAN);
+	snprintf(rel, sizeof(rel), "%s/holders/dm-0/dm/name", lun);
+	put_file(rel, "mpatha\n");
+	snprintf(rel, sizeof(rel), "%s/holders/dm-0/dm/uuid", lun);
+	put_file(rel, "mpath-3600140512345\n");
+	snprintf(rel, sizeof(rel), "%s/sdb1/partition", lun);
+	put_file(rel, "1\n");
+	snprintf(rel, sizeof(rel), "%s/sdb1/holders/dm-1/dm/name", lun);
+	put_file(rel, "vg0-backup\n");
+	snprintf(rel, sizeof(rel), "%s/sdb1/holders/dm-1/dm/uuid", lun);
+	put_file(rel, "LVM-abc\n");
+	put_file("proc/self/mounts",
+		 "/dev/mapper/vg0-backup /srv/backup xfs rw 0 0\n"
+		 "/dev/sda1 / ext4 rw 0 0\n");
+	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "not a target\n"
+			   "    in use: disk sdb\n"
+			   "    in use: multipath map mpatha (dm-0) on sdb\n"
+			   "    in use: sdb1 is an LVM PV: volume vg0-backup (dm-1)\n"
+			   "    in use: vg0-backup mounted on /srv/backup\n"
+			   "  module options:\n") != NULL, "%s", out);
+	free(out);
+	prep_teardown();
+}
+
 /* ---- status schema 2 (tests/test_fabrics_status_schema.sh) ---- */
 
 static int starts(const char *s, const char *prefix)
@@ -4484,6 +4810,15 @@ TEST_LIST = {
 	{ "efct_fence", test_efct_fence },
 	{ "efct_firmware_warning", test_efct_firmware_warning },
 	{ "efct_mixed_qla", test_efct_mixed_qla },
+	{ "prep_qla_disabled", test_prep_qla_disabled },
+	{ "prep_qla_dual", test_prep_qla_dual },
+	{ "prep_qla_ready", test_prep_qla_ready },
+	{ "prep_efct_lpfc", test_prep_efct_lpfc },
+	{ "prep_efct_ready", test_prep_efct_ready },
+	{ "prep_efct_updates", test_prep_efct_updates },
+	{ "prep_efct_firmware", test_prep_efct_firmware },
+	{ "prep_refused", test_prep_refused },
+	{ "prep_holders", test_prep_holders },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

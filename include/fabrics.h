@@ -403,6 +403,35 @@ extern int fab_link_wait;
  */
 int fab_fc_host(const char *wwn, char *host, size_t len);
 
+/* Read a sysfs or configfs file, trailing newlines dropped: 0, or -1 */
+int fab_read(const char *path, char *buf, size_t len);
+/* A qla2xxx module parameter (sysfs_root/module/qla2xxx): 0, or -1 */
+int fab_qla_param(const char *name, char *v, size_t len);
+/* The mode a per-host qlini_mode file at path selects: 0, or -1 */
+int fab_qla_host_mode(const char *path, char *mode, size_t len);
+
+/* ---- fc-prepare (usr/fabrics_prep.c) ---- */
+
+/*
+ * Root under which fc-prepare reads /etc/os-release, /lib/modules and
+ * /proc/self/mounts; "" normally, tests change it
+ */
+extern char fab_prep_root[512];
+
+/*
+ * fc-prepare print mode: discover each of ports[0..n) (WWPNs as
+ * fab_fc_wwn() writes them) - fc_host, PCI function, driver, PCI ID, SCSI
+ * host and what sits behind it - and print on out, per driver and sorted
+ * by WWPN, the commands that make it a target port. listed[0..n_listed)
+ * are the ports mhvtl-fabrics may use: qlini_mode=disabled is offered only
+ * when it turns no other qla2xxx port into a target. Executes and writes
+ * nothing. 0 printed; 2 refused, nothing printed, the reason in errbuf
+ * (a port without fc_host, or a link of its chain unreadable); -1 error.
+ */
+int fab_fc_prepare(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
+		   const char (*listed)[FAB_WWN_MAX], int n_listed,
+		   char *errbuf, size_t errlen);
+
 /*
  * configfs root, normally /sys/kernel/config/target. Tests point it at a
  * plain directory; cfs_fake then makes writes create files and rmdir remove

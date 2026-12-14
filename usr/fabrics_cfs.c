@@ -168,6 +168,11 @@ static int cfs_read(const char *path, char *buf, size_t len)
 	return 0;
 }
 
+int fab_read(const char *path, char *buf, size_t len)
+{
+	return cfs_read(path, buf, len);
+}
+
 static int is_dir(const char *path)
 {
 	struct stat st;
@@ -3343,7 +3348,7 @@ static int fc_tpg_wwn(const char *tpg, char *wwn)
 /* ---- qla2xxx ---- */
 
 /* A qla2xxx module parameter, 0 or -1 */
-static int qla_param(const char *name, char *v, size_t len)
+int fab_qla_param(const char *name, char *v, size_t len)
 {
 	char p[PATHLEN];
 
@@ -3358,7 +3363,7 @@ static int qla_param(const char *name, char *v, size_t len)
  * the mode is the value after "Current selection:"; a file holding just
  * the mode word is taken as it is. 0, or -1 when unreadable.
  */
-static int qla_host_mode(const char *path, char *mode, size_t len)
+int fab_qla_host_mode(const char *path, char *mode, size_t len)
 {
 	char	buf[512], *sel, *end;
 
@@ -3392,13 +3397,13 @@ static int qla_mode_check(const char *host, char *reason, size_t len)
 	char	p[PATHLEN], mode[32], hmode[32];
 	int	has_host;
 
-	if (qla_param("qlini_mode", mode, sizeof(mode))) {
+	if (fab_qla_param("qlini_mode", mode, sizeof(mode))) {
 		snprintf(reason, len, "cannot read the qla2xxx parameter qlini_mode; is qla2xxx loaded?");
 		return -1;
 	}
 	has_host = !mkpath(p, "%s/class/scsi_host/%s/qlini_mode", sysfs_root,
 			   host) && !access(p, F_OK);
-	if (has_host && qla_host_mode(p, hmode, sizeof(hmode))) {
+	if (has_host && fab_qla_host_mode(p, hmode, sizeof(hmode))) {
 		snprintf(reason, len, "cannot read the mode from %s/qlini_mode", host);
 		return -1;
 	}
@@ -3566,7 +3571,7 @@ static int qla_fc_tape(void)
 {
 	char v[16];
 
-	if (qla_param("ql2xtgt_tape_enable", v, sizeof(v)))
+	if (fab_qla_param("ql2xtgt_tape_enable", v, sizeof(v)))
 		return -1;
 	return strcmp(v, "0") != 0;
 }
