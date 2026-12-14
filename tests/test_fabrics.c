@@ -3718,12 +3718,12 @@ void test_efct_enable(void)
 	free(log);
 	log = NULL;
 
-	/* Written, but the link doesn't come up */
+	/* Written, but the link doesn't come up: degraded by its link */
 	put_file("target/" ETPG "/enable", "0\n");
 	put_file("sys/class/fc_host/host9/port_state", "Offline\n");
-	TEST_CHECK(apply_logged(&log) == -1);
-	TEST_CHECK_(strstr(err, FC_E ": cannot enable: ") &&
-		    strstr(err, strerror(ENOLINK)), "%s", err);
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_E ": host9: link Offline"),
+		    "%s", err);
 	TEST_CHECK_(strstr(log, "write " ETPG "/enable 1\n") != NULL, "%s", log);
 	free(log);
 	log = NULL;
@@ -3742,6 +3742,43 @@ void test_efct_enable(void)
 	TEST_CHECK_(!strstr(log, "/enable"), "%s", log);
 	free(log);
 	fc_teardown();
+}
+
+/*
+ * The efct port's link stays down after the TPG this apply created is
+ * enabled (VM 159: the initiator port of a fresh target disabled), mirroring
+ * qla_link_down_after_enable: the target is applied in full and the run
+ * exits 4 instead of failing; the qla2xxx port of the same apply is served.
+ * Once the link is up the same apply returns 0.
+ */
+void test_efct_link_down_after_enable(void)
+{
+	char *log = NULL;
+
+	qla_setup("disabled", NULL);
+	efct_ports();
+	fab_fc_fabrics[1] = &fabric_efct;
+	fab_fc_fabrics[2] = NULL;
+	efct_tpg("1\n");
+	put_file("sys/class/fc_host/host9/port_state", "Linkdown\n");
+	fc_lib(&conf, 10, 2, 0, FC_B, FC_I1);
+	fc_lib(&conf, 20, 2, 0, FC_E, FC_I1);
+	TEST_CHECK(apply_logged(&log) == 1);
+	TEST_CHECK_(!strcmp(err, "FC port " FC_E ": host9: link Linkdown"),
+		    "%s", err);
+	TEST_CHECK_(strstr(log, "write " ETPG "/enable 1\n") != NULL, "%s", log);
+	free(log);
+	TEST_CHECK(links_to(QACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_12"));
+	TEST_CHECK(links_to(EACL(FC_I1) "/lun_2/lun%s%s", "", "", "lun_22"));
+	TEST_CHECK_(strstr(state_text(), "qla2xxx " FC_B "\n") &&
+		    strstr(state_text(), "efct " FC_E "\n"), "state: %s",
+		    state_text());
+	TEST_CHECK_(strstr(status_all_text(),
+			   "\"degraded_reason\":\"host9: link Linkdown\""),
+		    "status: %s", status_all_text());
+	put_file("sys/class/fc_host/host9/port_state", "Online\n");
+	TEST_CHECK_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	qla_teardown();
 }
 
 /*
@@ -4025,6 +4062,7 @@ TEST_LIST = {
 	{ "qla_degraded_keeps_acl", test_qla_degraded_keeps_acl },
 	{ "qla_remove_link_down", test_qla_remove_link_down },
 	{ "efct_apply_tpg", test_efct_apply_tpg },
+	{ "efct_link_down_after_enable", test_efct_link_down_after_enable },
 	{ "efct_attrs_unverifiable", test_efct_attrs_unverifiable },
 	{ "efct_attrs_mismatch", test_efct_attrs_mismatch },
 	{ "efct_second_tpg", test_efct_second_tpg },

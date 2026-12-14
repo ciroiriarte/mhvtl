@@ -272,10 +272,10 @@ written, the driver defaults stay, and \fBdemo_attributes\fR is
 \fBunverifiable\fR. A value that doesn't read back is reported, not fatal.
 .IP \(bu
 The port comes up when the target is enabled. \fBapply\fR writes
-\fBenable=1\fR only when it reads 0, then waits up to 10 seconds for the
-link to be \fBOnline\fR, because \fBefct\fR reads 1 even when bringing
-the port up failed. Once enabled, a link that isn't \fBOnline\fR degrades
-the port.
+\fBenable=1\fR only when it reads 0, because \fBefct\fR reads 1 even
+when bringing the port up failed (the write itself fails then). As with
+\fBqla2xxx\fR, \fBapply\fR then waits up to 10 seconds for the link to
+be \fBOnline\fR; a link that isn't degrades the port (exit 4).
 .IP \(bu
 \fBefct\fR shows no session for an ACL, so \fBlogged_in\fR is
 \fBnull\fR and a dropped ACL is always kept (\fBacl_retained\fR

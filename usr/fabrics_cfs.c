@@ -3611,15 +3611,14 @@ static int efct_apply_tpg(const char *tpg, const struct fab_tpg_plan *plan)
 }
 
 /*
- * Write 1 only when enable reads 0, then wait for the port's link: the
- * write's return covers efct_xport_control() failing, the link the port
- * coming up
+ * Write 1 only when enable reads 0: the write's return covers
+ * efct_xport_control() failing. The link coming up is left to the check
+ * after enable (recheck_link()), which degrades the port if it doesn't,
+ * as on qla2xxx.
  */
 static int efct_enable_tpg(const char *tpg)
 {
-	const struct timespec	tick = { 0, 100 * 1000 * 1000 };
-	char			p[PATHLEN], v[32], wwn[FAB_WWN_MAX], host[64];
-	time_t			deadline;
+	char	p[PATHLEN], v[32];
 
 	if (mkpath(p, "%s/enable", tpg) || cfs_read(p, v, sizeof(v)))
 		return -1;
@@ -3629,22 +3628,7 @@ static int efct_enable_tpg(const char *tpg)
 		errno = EIO;
 		return -1;
 	}
-	if (cfs_write(p, "1"))
-		return -1;
-	if (fc_tpg_wwn(tpg, wwn) || fab_fc_host(wwn, host, sizeof(host)) ||
-	    mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root, host)) {
-		errno = ENODEV;
-		return -1;
-	}
-	deadline = now() + fab_link_wait;
-	while (cfs_read(p, v, sizeof(v)) || strcmp(v, "Online")) {
-		if (now() >= deadline) {
-			errno = ENOLINK;
-			return -1;
-		}
-		nanosleep(&tick, NULL);
-	}
-	return 0;
+	return cfs_write(p, "1");
 }
 
 /* No session source (see above): unknown, so a dropped ACL is kept */
