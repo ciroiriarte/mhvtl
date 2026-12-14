@@ -17,6 +17,11 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=MHVTL_BACKEND=mhvtl
 EnvironmentFile=-@CONF_PATH@/mhvtl.conf
+# QLogic FC ports need tcm_qla2xxx, which nothing else loads: unlike iscsi,
+# creating target/qla2xxx in configfs loads no module. Only with an FC record
+# and qla2xxx loaded (a QLogic HBA). "+": the bounding set below has no
+# CAP_SYS_MODULE. efct is loaded by its udev rule (efct-target.rules.sample).
+ExecStartPre=+/bin/sh -c 'grep -qiE "^fc[[:space:]]*:" @CONF_PATH@/fabrics.conf && [ -d /sys/module/qla2xxx ] || exit 0; exec modprobe tcm_qla2xxx'
 ExecStart=@BIN_PATH@/mhvtl-fabrics apply
 # Exit 4: applied, but an FC port is degraded (missing, offline, not in
 # target mode, or a target this tool doesn't own). The other ports serve,

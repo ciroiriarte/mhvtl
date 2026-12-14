@@ -250,7 +250,8 @@ No FC target modules are built.
 LPe31000/LPe32000, which \fBlpfc\fR takes, need \fBdriver_override\fR set
 to \fBefct\fR, which is lost at reboot.
 \fI/usr/share/mhvtl/efct-target.rules.sample\fR is a \fBudev\fR(7) rule
-that sets it, with the commands to move a running port. Each function is
+that sets it and loads \fBefct\fR (the function's modalias names only
+\fBlpfc\fR), with the commands to move a running port. Each function is
 one port, so one card can have \fBefct\fR and \fBlpfc\fR ports. At probe
 \fBefct\fR flashes \fI/lib/firmware/unknown.grp\fR (or
 \fILPE31004.grp\fR, \fILPE36000.grp\fR) into the adapter when its revision
@@ -300,6 +301,8 @@ after their record was deleted, and the fence markers.
 and \fBremove\fR before it stops. It is also part of
 \fBmhvtl-tcmu-handler.service\fR, so restarting the handler removes the
 targets first and applies them again afterwards.
+With an \fBFC\fR record and \fBqla2xxx\fR loaded, it loads
+\fBtcm_qla2xxx\fR first, which nothing else does at boot.
 After editing
 .BR fabrics.conf (5),
 run \fBsystemctl reload mhvtl-fabrics.service\fR: it runs \fBapply\fR, so
