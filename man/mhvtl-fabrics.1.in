@@ -103,10 +103,15 @@ loaded.
 \fIefct-target.rules.sample\fR for its PCI address, \fBefct\fR in the
 initrd modules (\fI/etc/initramfs-tools/modules\fR, or
 \fBadd_drivers\fR in \fI/etc/dracut.conf.d\fR), the initrd rebuild and
-the commands that move the port now. It says when \fBefct.ko\fR is not
-under \fIkernel/\fR (DKMS, \fIupdates/\fR): the initrd then loads the
-in-tree copy unless efct is in its modules list. The firmware warning as
-in \fBcheck\fR.
+the commands that move the port now. When \fBefct.ko\fR is not under
+\fIkernel/\fR (DKMS, \fIupdates/\fR) it says so and adds the initrd
+modules step for a ready port too: otherwise the initrd loads the
+in-tree copy. A rule whose \fBKERNEL==\fR address is already in
+\fI/etc/udev/rules.d/70-mhvtl-efct.rules\fR, and \fBefct\fR already in
+\fI/etc/initramfs-tools/modules\fR or an \fBadd_drivers\fR line of
+\fI/etc/dracut.conf.d/*.conf\fR, are reported as already set, not
+printed again; the rebuild is printed only with a step that needs it.
+The firmware warning as in \fBcheck\fR.
 .RE
 .IP
 The initrd tool follows \fI/etc/os-release\fR: \fBupdate-initramfs \-u\fR

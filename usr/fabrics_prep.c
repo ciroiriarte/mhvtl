@@ -661,17 +661,88 @@ static int prepare_qla(FILE *out, struct prep_port *pp, int n,
 
 /* ---- efct ---- */
 
+#define EFCT_RULES	"/etc/udev/rules.d/70-mhvtl-efct.rules"
+#define INITRAMFS_MODULES	"/etc/initramfs-tools/modules"
+#define DRACUT_CONF_D	"/etc/dracut.conf.d"
+
+static int is_mover(const struct prep_port *pp)
+{
+	return !strcmp(pp->driver, "lpfc") && !strcmp(pp->id, EFCT_OVERRIDE_ID);
+}
+
+/* Whether a line of /etc/initramfs-tools/modules loads efct */
+static int initramfs_has_efct(void)
+{
+	char	 p[PATHLEN], *text, *line, *save = NULL;
+	int	 found = 0;
+
+	if (mkpath(p, "%s" INITRAMFS_MODULES, fab_prep_root) ||
+	    !(text = read_all(p)))
+		return 0;
+	for (line = strtok_r(text, "\n", &save); line && !found;
+	     line = strtok_r(NULL, "\n", &save)) {
+		line += strspn(line, " \t");
+		found = !strncmp(line, "efct", 4) &&
+			(!line[4] || line[4] == ' ' || line[4] == '\t');
+	}
+	free(text);
+	return found;
+}
+
+/* Whether an add_drivers line of a dracut.conf.d/ *.conf names efct */
+static int dracut_has_efct(void)
+{
+	char		 p[PATHLEN], *text, *line, *save, *c;
+	DIR		*d;
+	struct dirent	*e;
+	int		 found = 0;
+	size_t		 k;
+
+	if (mkpath(p, "%s" DRACUT_CONF_D, fab_prep_root) || !(d = opendir(p)))
+		return 0;
+	while (!found && (e = readdir(d))) {
+		k = strlen(e->d_name);
+		if (k < 5 || strcmp(e->d_name + k - 5, ".conf") ||
+		    mkpath(p, "%s" DRACUT_CONF_D "/%s", fab_prep_root,
+			   e->d_name) || !(text = read_all(p)))
+			continue;
+		save = NULL;
+		for (line = strtok_r(text, "\n", &save); line && !found;
+		     line = strtok_r(NULL, "\n", &save)) {
+			line += strspn(line, " \t");
+			if (strncmp(line, "add_drivers", 11))
+				continue;
+			for (c = line + 11; *c; c++)
+				if (strchr("+=\"'\t", *c))
+					*c = ' ';
+			found = has_word(line + 11, "efct");
+		}
+		free(text);
+	}
+	closedir(d);
+	return found;
+}
+
+/* Whether the efct rules file has a rule for PCI function pci */
+static int rule_has(const char *rules, const char *pci)
+{
+	char want[96];
+
+	snprintf(want, sizeof(want), "KERNEL==\"%s\"", pci);
+	return rules && strstr(rules, want);
+}
+
 static void prepare_efct(FILE *out, struct prep_port *pp, int n,
 			 enum distro dist, const char *release)
 {
-	char	path[PATHLEN], warn[512];
-	int	i, any = 0, move = 0, rc;
+	char	path[PATHLEN], warn[512], p[PATHLEN], *rules = NULL;
+	int	i, any = 0, move = 0, rc, missing = 0, oot = 0;
+	int	deb_need, dracut_need, mod_set;
 
 	for (i = 0; i < n; i++) {
 		if (!strcmp(pp[i].driver, "efct"))
 			any = 1;
-		else if (!strcmp(pp[i].driver, "lpfc") &&
-			 !strcmp(pp[i].id, EFCT_OVERRIDE_ID))
+		else if (is_mover(&pp[i]))
 			any = move = 1;
 	}
 	if (!any)
@@ -680,29 +751,71 @@ static void prepare_efct(FILE *out, struct prep_port *pp, int n,
 	for (i = 0; i < n; i++) {
 		if (!strcmp(pp[i].driver, "efct"))
 			print_port(out, &pp[i], "ready");
-		else if (!strcmp(pp[i].driver, "lpfc") &&
-			 !strcmp(pp[i].id, EFCT_OVERRIDE_ID))
+		else if (is_mover(&pp[i]))
 			print_port(out, &pp[i], "not a target, move it to efct");
 	}
+	rc = module_path(release, "efct", path, sizeof(path));
+	if (rc > 0)
+		fprintf(out, "  efct is not built for kernel %s\n", release);
+	oot = !rc && strncmp(path, "kernel/", 7);
+
+	/*
+	 * efct goes in the initrd modules for a moved port (lpfc is in the
+	 * initrd, so the rule must be, and its kmod load needs efct there)
+	 * and for an efct.ko outside kernel/: initramfs-tools adds
+	 * kernel/drivers/scsi by path, so the initrd would hold only the
+	 * in-tree copy. Steps already in the files are not printed again.
+	 */
+	deb_need = dist != DISTRO_DRACUT && !initramfs_has_efct();
+	dracut_need = dist != DISTRO_DEBIAN && !dracut_has_efct();
+	mod_set = dist == DISTRO_DEBIAN ? !deb_need :
+		  dist == DISTRO_DRACUT ? !dracut_need :
+		  !deb_need || !dracut_need;
+	if (!move && !oot)
+		deb_need = dracut_need = 0;
+	if (oot)
+		fprintf(out, "  efct for kernel %s is %s, outside kernel/: %s\n",
+			release, path, mod_set ?
+			"efct is in the initrd modules, so the initrd holds it" :
+			"unless efct is in the initrd modules (below), the initrd loads the in-tree efct");
+
 	if (move) {
-		fprintf(out, "  a udev rule sets driver_override at every boot and loads efct:\n");
+		if (!mkpath(p, "%s" EFCT_RULES, fab_prep_root))
+			rules = read_all(p);
 		for (i = 0; i < n; i++)
-			if (!strcmp(pp[i].driver, "lpfc") &&
-			    !strcmp(pp[i].id, EFCT_OVERRIDE_ID))
-				fprintf(out, "    echo 'ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"%s\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"' >> /etc/udev/rules.d/70-mhvtl-efct.rules\n",
+			if (is_mover(&pp[i]) && !rule_has(rules, pp[i].pci))
+				missing = 1;
+		for (i = 0; i < n; i++)
+			if (is_mover(&pp[i]) && rule_has(rules, pp[i].pci))
+				fprintf(out, "  udev rule for %s: already in " EFCT_RULES "\n",
 					pp[i].pci);
-		fprintf(out, "  lpfc is in the initrd, so the rule and efct must be too; then rebuild it:\n");
-		if (dist != DISTRO_DRACUT)
-			fprintf(out, "%s    echo efct >> /etc/initramfs-tools/modules\n",
+		if (missing)
+			fprintf(out, "  a udev rule sets driver_override at every boot and loads efct:\n");
+		for (i = 0; i < n; i++) {
+			if (is_mover(&pp[i]) && !rule_has(rules, pp[i].pci))
+				fprintf(out, "    echo 'ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"%s\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"' >> " EFCT_RULES "\n",
+					pp[i].pci);
+		}
+		free(rules);
+	}
+	if ((move || oot) && mod_set)
+		fprintf(out, "  efct: already in the initrd modules\n");
+	if (missing || deb_need || dracut_need) {
+		fprintf(out, missing ?
+			"  lpfc is in the initrd, so the rule and efct must be too; then rebuild it:\n" :
+			"  add efct to the initrd modules and rebuild it:\n");
+		if (deb_need)
+			fprintf(out, "%s    echo efct >> " INITRAMFS_MODULES "\n",
 				dist == DISTRO_UNKNOWN ? "    # Debian, Ubuntu, Proxmox VE:\n" : "");
-		if (dist != DISTRO_DEBIAN)
-			fprintf(out, "%s    echo 'add_drivers+=\" efct \"' > /etc/dracut.conf.d/mhvtl-efct.conf\n",
+		if (dracut_need)
+			fprintf(out, "%s    echo 'add_drivers+=\" efct \"' > " DRACUT_CONF_D "/mhvtl-efct.conf\n",
 				dist == DISTRO_UNKNOWN ? "    # RHEL, Rocky, openSUSE:\n" : "");
 		print_initrd(out, dist);
+	}
+	if (move) {
 		fprintf(out, "  to move a port now, after stopping whatever uses it:\n");
 		for (i = 0; i < n; i++) {
-			if (strcmp(pp[i].driver, "lpfc") ||
-			    strcmp(pp[i].id, EFCT_OVERRIDE_ID))
+			if (!is_mover(&pp[i]))
 				continue;
 			fprintf(out, "    echo efct > /sys/bus/pci/devices/%s/driver_override\n"
 				"    echo %s > /sys/bus/pci/drivers/lpfc/unbind\n"
@@ -710,12 +823,6 @@ static void prepare_efct(FILE *out, struct prep_port *pp, int n,
 				pp[i].pci, pp[i].pci, pp[i].pci);
 		}
 	}
-	rc = module_path(release, "efct", path, sizeof(path));
-	if (rc > 0)
-		fprintf(out, "  efct is not built for kernel %s\n", release);
-	else if (!rc && strncmp(path, "kernel/", 7))
-		fprintf(out, "  efct for kernel %s is %s, outside kernel/: list efct in the initrd modules (above), or the initrd loads the in-tree efct\n",
-			release, path);
 	if (fabric_efct.status_warning &&
 	    fabric_efct.status_warning(warn, sizeof(warn)))
 		fprintf(out, "  warning: %s\n", warn);
@@ -788,9 +895,7 @@ int fab_fc_prepare(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 		fprintf(buf, "no FC target driver for:\n");
 		for (i = 0; i < n; i++) {
 			if (!strcmp(pp[i].driver, "qla2xxx") ||
-			    !strcmp(pp[i].driver, "efct") ||
-			    (!strcmp(pp[i].driver, "lpfc") &&
-			     !strcmp(pp[i].id, EFCT_OVERRIDE_ID)))
+			    !strcmp(pp[i].driver, "efct") || is_mover(&pp[i]))
 				continue;
 			print_port(buf, &pp[i], !strcmp(pp[i].driver, "lpfc") ?
 				   "efct takes only LPe31000/LPe32000 (" EFCT_OVERRIDE_ID ") functions" :

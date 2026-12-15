@@ -4510,13 +4510,76 @@ void test_prep_efct_ready(void)
  */
 void test_prep_efct_updates(void)
 {
+	const char *dep = "updates/dkms/efct.ko.xz: kernel/drivers/target/target_core_mod.ko\n";
 	char *out;
 
-	prep_efct("efct", OS_DEBIAN,
-		  "updates/dkms/efct.ko.xz: kernel/drivers/target/target_core_mod.ko\n");
+	/* A ready port: the initrd step is printed here, not "above" */
+	prep_efct("efct", OS_DEBIAN, dep);
+	prep_expect(PORTS_E, 1,
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"efct (experimental):\n"
+		"  " FC_E " host9 0000:09:00.0 10df:e300 efct: ready\n"
+		"  efct for kernel " REL " is updates/dkms/efct.ko.xz, outside kernel/: unless efct is in the initrd modules (below), the initrd loads the in-tree efct\n"
+		"  add efct to the initrd modules and rebuild it:\n"
+		"    echo efct >> /etc/initramfs-tools/modules\n"
+		"    update-initramfs -u\n");
+	prep_teardown();
+
+	/* Already listed (VM 159): no step, no rebuild */
+	prep_efct("efct", OS_DEBIAN, dep);
+	put_file("etc/initramfs-tools/modules", "# List of modules\nlpfc_x\n  efct\n");
+	prep_expect(PORTS_E, 1,
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"efct (experimental):\n"
+		"  " FC_E " host9 0000:09:00.0 10df:e300 efct: ready\n"
+		"  efct for kernel " REL " is updates/dkms/efct.ko.xz, outside kernel/: efct is in the initrd modules, so the initrd holds it\n"
+		"  efct: already in the initrd modules\n");
+	prep_teardown();
+
+	/* dracut: add_drivers in any dracut.conf.d file counts */
+	prep_efct("efct", OS_ROCKY, dep);
+	put_file("etc/dracut.conf.d/local.conf", "add_drivers+=\" foo efct \"\n");
 	TEST_CHECK_(prep_run(PORTS_E, 1, &out) == 0, "%s", err);
-	TEST_CHECK_(strstr(out, "  efct for kernel " REL " is updates/dkms/efct.ko.xz, outside kernel/: list efct in the initrd modules (above), or the initrd loads the in-tree efct\n")
-		    != NULL, "%s", out);
+	TEST_CHECK_(strstr(out, "  efct: already in the initrd modules\n") &&
+		    !strstr(out, "dracut -f"), "%s", out);
+	free(out);
+	prep_teardown();
+}
+
+/*
+ * Steps already done are not printed again: a udev rule for the port's
+ * PCI address in 70-mhvtl-efct.rules, efct in the initrd modules. The
+ * rebuild only comes with a step that needs it.
+ */
+void test_prep_efct_already_set(void)
+{
+	static const char ports[][FAB_WWN_MAX] = { FC_E, FC_C };
+	char *out;
+
+	prep_efct("lpfc", OS_DEBIAN, MODDEP_INTREE);
+	fake_fc_host("host8", FC_C, "lpfc");
+	prep_pci_id("host8", "0x10df\n", "0xe300\n");
+	put_file("etc/udev/rules.d/70-mhvtl-efct.rules",
+		 "ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:09:00.0\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"\n");
+	put_file("etc/initramfs-tools/modules", "efct\n");
+	/* One rule missing: it and the rebuild, not the modules line */
+	TEST_CHECK_(prep_run(ports, 2, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out,
+		"  udev rule for 0000:09:00.0: already in /etc/udev/rules.d/70-mhvtl-efct.rules\n"
+		"  a udev rule sets driver_override at every boot and loads efct:\n"
+		"    echo 'ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:08:00.0\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"' >> /etc/udev/rules.d/70-mhvtl-efct.rules\n"
+		"  efct: already in the initrd modules\n"
+		"  lpfc is in the initrd, so the rule and efct must be too; then rebuild it:\n"
+		"    update-initramfs -u\n"
+		"  to move a port now") != NULL, "%s", out);
+	free(out);
+	/* Everything set: the move commands only */
+	TEST_CHECK_(prep_run(PORTS_E, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out,
+		"  udev rule for 0000:09:00.0: already in /etc/udev/rules.d/70-mhvtl-efct.rules\n"
+		"  efct: already in the initrd modules\n"
+		"  to move a port now") && !strstr(out, "update-initramfs -u") &&
+		!strstr(out, "echo 'ACTION"), "%s", out);
 	free(out);
 	prep_teardown();
 }
@@ -4816,6 +4879,7 @@ TEST_LIST = {
 	{ "prep_efct_lpfc", test_prep_efct_lpfc },
 	{ "prep_efct_ready", test_prep_efct_ready },
 	{ "prep_efct_updates", test_prep_efct_updates },
+	{ "prep_efct_already_set", test_prep_efct_already_set },
 	{ "prep_efct_firmware", test_prep_efct_firmware },
 	{ "prep_refused", test_prep_refused },
 	{ "prep_holders", test_prep_holders },
