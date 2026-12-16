@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -454,11 +455,12 @@ int main(int argc, char *argv[])
 	}
 
 	/*
-	 * Test hooks: point the engine at a plain directory. Never as root, so
-	 * a privileged caller passing its environment through can't redirect
+	 * Test hooks: point the engine at a plain directory. Never as root or
+	 * set-id/with file capabilities (AT_SECURE, getauxval(3)), so a
+	 * privileged caller passing its environment through can't redirect
 	 * writes.
 	 */
-	if (geteuid() != 0) {
+	if (geteuid() != 0 && !getauxval(AT_SECURE)) {
 		env = getenv("MHVTL_FABRICS_CONFIGFS");
 		if (env) {
 			snprintf(cfs_root, sizeof(cfs_root), "%s", env);

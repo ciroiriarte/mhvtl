@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #include "acutest.h"
@@ -4774,6 +4775,7 @@ static void apply_fixture(const char *os)
 		"d=%s\n"
 		"echo \"$*\" >> $d/initrd.log\n"
 		"case \"$1\" in -u) f=$d/boot/initrd.img-$3;; *) f=$2;; esac\n"
+		"if [ -e $d/initrd.sleep ]; then touch $d/initrd.started; sleep $(cat $d/initrd.sleep); fi\n"
 		"rc=$(cat $d/initrd.rc 2>/dev/null || echo 0)\n"
 		"if [ \"$rc\" != 0 ]; then echo torn > \"$f\"; exit $rc; fi\n"
 		"echo 'new initrd' > \"$f\"\n", root);
@@ -5321,6 +5323,151 @@ void test_prep_apply_refused_options(void)
 	apply_teardown();
 }
 
+/*
+ * Manifests --apply could not have written are refused, whatever their
+ * phase: nothing named in them is touched (reviewer repros)
+ */
+void test_prep_manifest_invalid(void)
+{
+	static const char *const bad[] = {
+		/* staged names a file outside the transaction */
+		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
+		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.bak\n"
+		"file /etc/modprobe.d/none.conf\nexisted 0\nmode 0644\nowner 0 0\n"
+		"selinux -\nbackup -\nstaged /etc/fstab\n"
+		"new fnv1a64:0000000000000000\ninstalled 0\nend\n",
+		/* the same with a target --apply writes, staged still foreign */
+		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
+		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.1\n"
+		"file /etc/modprobe.d/qla2xxx-target.conf\nexisted 0\nmode 0644\nowner 0 0\n"
+		"selinux -\nbackup -\nstaged /etc/fstab\n"
+		"new fnv1a64:0000000000000000\ninstalled 0\nend\n",
+		/* recovering out of range */
+		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering -3\n"
+		"initrd /boot/i\ninitrd-backup /boot/i.bak\n"
+		"file /etc/modprobe.d/x.conf\nexisted 0\nmode 0644\nowner 0 0\n"
+		"selinux -\nbackup -\nstaged /etc/modprobe.d/x.conf.new\n"
+		"new fnv1a64:0000000000000000\ninstalled 0\nend\n",
+		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 3\n"
+		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.1\nend\n",
+		/* an id that walks out of the directory, an initrd outside /boot */
+		"mhvtl-fc-prepare-txn 1\nid ../../etc/x\nphase planned\nrecovering 0\n"
+		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.../../etc/x\nend\n",
+		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
+		"initrd /etc/shadow\ninitrd-backup /etc/shadow.mhvtl-bak.1\nend\n",
+		/* a backup that is not the derived name */
+		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
+		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.1\n"
+		"file /etc/initramfs-tools/modules\nexisted 1\nmode 0644\nowner 0 0\n"
+		"selinux -\nbackup /etc/shadow\nstaged /etc/initramfs-tools/modules.mhvtl-new.1\n"
+		"new fnv1a64:0000000000000000\ninstalled 1\nend\n",
+	};
+	char	*out;
+	size_t	 i;
+
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		TEST_CASE_("manifest %zu", i);
+		apply_fixture(OS_DEBIAN);
+		put_file("etc/fstab", "/dev/sda1 / ext4\n");
+		put_file("etc/shadow", "root:x\n");
+		put_file("boot/initrd.img-x", "x\n");
+		put_file("boot/initrd.img-x.bak", "y\n");
+		put_file(MANIFEST, bad[i]);
+		TEST_CHECK(recover_run(&out) == 1);
+		TEST_CHECK_(strstr(err, "fc-prepare.txn is not a") != NULL, "%s", err);
+		free(out);
+		TEST_CHECK(apply_run(&out) == 2);
+		free(out);
+		TEST_CHECK(holds("etc/fstab", "/dev/sda1 / ext4\n") &&
+			   holds("etc/shadow", "root:x\n") &&
+			   holds("boot/initrd.img-x", "x\n") && untouched());
+		apply_teardown();
+	}
+}
+
+/*
+ * The initrd tool outlives a killed --apply: it holds the lock, so
+ * --recover waits for it instead of restoring under it
+ */
+void test_prep_apply_tool_holds_lock(void)
+{
+	char	 p[1024], *out;
+	pid_t	 pid;
+	int	 i, st, rc = 2;
+
+	apply_fixture(OS_DEBIAN);
+	put_file("initrd.sleep", "2\n");
+	fflush(NULL);
+	pid = fork();
+	TEST_ASSERT(pid >= 0);
+	if (!pid) {
+		FILE *fp = fopen("/dev/null", "w");
+
+		_exit(fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, 0, err,
+					   sizeof(err)));
+	}
+	snprintf(p, sizeof(p), "%s/initrd.started", root);
+	for (i = 0; i < 500 && access(p, F_OK); i++)
+		usleep(10000);
+	TEST_ASSERT(kill(pid, SIGKILL) == 0);
+	TEST_ASSERT(waitpid(pid, &st, 0) == pid);
+	TEST_CHECK(recover_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "another fc-prepare holds") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(apply_run(&out) == 2);
+	free(out);
+	for (i = 0; i < 1000 && rc == 2; i++) {
+		usleep(10000);
+		rc = recover_run(&out);
+		free(out);
+	}
+	TEST_CHECK_(rc == 0, "rc %d: %s", rc, err);
+	TEST_CHECK(untouched());
+	apply_teardown();
+}
+
+/*
+ * Mode, owner and SELinux context of a file survive install and restore;
+ * fchown() before fchmod(), so set-id bits survive too
+ */
+void test_prep_apply_metadata(void)
+{
+	const char	*ctx = "system_u:object_r:etc_t:s0";
+	char		 p[1024], got[256], *out;
+	struct stat	 st;
+	ssize_t		 k;
+	int		 sel;
+
+	apply_fixture(OS_DEBIAN);
+	snprintf(p, sizeof(p), "%s/" MODULES, root);
+	TEST_ASSERT(chmod(p, 02640) == 0);
+	sel = !lsetxattr(p, "security.selinux", ctx, strlen(ctx) + 1, 0);
+	if (!sel)
+		TEST_MSG("no security.selinux here (%s): context not checked",
+			 strerror(errno));
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(installed());
+	TEST_CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 02640 &&
+		   st.st_uid == geteuid());
+	if (sel) {
+		k = lgetxattr(p, "security.selinux", got, sizeof(got));
+		TEST_CHECK(k > 0 && !strcmp(got, ctx));
+	}
+	apply_teardown();
+
+	/* Restored by a rollback */
+	apply_fixture(OS_DEBIAN);
+	snprintf(p, sizeof(p), "%s/" MODULES, root);
+	TEST_ASSERT(chmod(p, 0640) == 0);
+	put_file("initrd.rc", "1\n");
+	TEST_CHECK(apply_run(&out) == 5);
+	free(out);
+	TEST_CHECK(untouched());
+	TEST_CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0640);
+	apply_teardown();
+}
+
 /* A disk appears behind host7 after the backups */
 static void add_disk_hook(const char *at)
 {
@@ -5759,6 +5906,9 @@ TEST_LIST = {
 	{ "prep_recover_killed", test_prep_recover_killed },
 	{ "prep_manifest_trust", test_prep_manifest_trust },
 	{ "prep_recover_foreign_edit", test_prep_recover_foreign_edit },
+	{ "prep_manifest_invalid", test_prep_manifest_invalid },
+	{ "prep_apply_tool_holds_lock", test_prep_apply_tool_holds_lock },
+	{ "prep_apply_metadata", test_prep_apply_metadata },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

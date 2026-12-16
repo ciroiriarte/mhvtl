@@ -44,7 +44,10 @@
  *
  * Paths are as printed (/etc/...), under fab_prep_root. The checksum
  * tells whether a file holds what --apply wrote; it guards against
- * accidents, not attacks.
+ * accidents, not attacks. --recover as root deletes and overwrites what
+ * the manifest names, so txn_check() accepts only what --apply could
+ * have written: the known target files, names derived from them and the
+ * id, an initrd under /boot as find_initrd() names it.
  */
 #define TXN_DIR		"/var/lib/mhvtl"
 #define TXN_PATH	TXN_DIR "/fc-prepare.txn"
@@ -79,6 +82,7 @@ struct txn {
 	char		initrd_backup[PATHLEN];
 	int		n;
 	struct txn_file	f[PLAN_FILES];
+	int		lock;		/* not recorded: the lock's fd */
 };
 
 /* path under fab_prep_root */
@@ -251,10 +255,11 @@ static int set_meta(int fd, const struct txn_file *f)
 {
 	struct stat st;
 
-	if (fchmod(fd, f->mode) || fstat(fd, &st))
-		return -1;
-	if ((st.st_uid != f->uid || st.st_gid != f->gid) &&
-	    fchown(fd, f->uid, f->gid))
+	/* fchown() clears set-id bits: the mode after it */
+	if (fstat(fd, &st) ||
+	    ((st.st_uid != f->uid || st.st_gid != f->gid) &&
+	     fchown(fd, f->uid, f->gid)) ||
+	    fchmod(fd, f->mode))
 		return -1;
 	if (f->selinux[0] &&
 	    fsetxattr(fd, "security.selinux", f->selinux,
@@ -410,9 +415,95 @@ static int txn_save(const struct txn *t, const char *label)
 	return rename(tmp, path) || sync_dir(path) ? -1 : 0;
 }
 
-static int valid_path(const char *s)
+static int is_target(const char *path)
 {
-	return s[0] == '/' && !strstr(s, "/../") && strlen(s) < 128;
+	return !strcmp(path, QLA_CONF) || !strcmp(path, EFCT_RULES) ||
+	       !strcmp(path, INITRAMFS_MODULES) || !strcmp(path, DRACUT_EFCT_CONF);
+}
+
+/* Whether s is one or more of chars, and shorter than max */
+static int only(const char *s, const char *chars, size_t max)
+{
+	size_t k = strlen(s);
+
+	return k && k < max && s[strspn(s, chars)] == '\0';
+}
+
+#define ALNUM	"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/* /boot/initrd.img-<r>, /boot/initramfs-<r>.img or /boot/initrd-<r> */
+static int valid_initrd(const char *s)
+{
+	static const char *const pre[] = {
+		"/boot/initrd.img-", "/boot/initramfs-", "/boot/initrd-",
+	};
+	char	rel[256];
+	size_t	i, k;
+
+	for (i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) {
+		k = strlen(pre[i]);
+		if (strncmp(s, pre[i], k))
+			continue;
+		snprintf(rel, sizeof(rel), "%s", s + k);
+		if (i == 1) {
+			k = strlen(rel);
+			if (k < 5 || strcmp(rel + k - 4, ".img"))
+				return 0;
+			rel[k - 4] = '\0';
+		}
+		return only(rel, ALNUM "._+~-", 128);
+	}
+	return 0;
+}
+
+/* NULL when t is a record --apply could have written, else what isn't */
+static const char *txn_check(const struct txn *t)
+{
+	char	want[PATHLEN];
+	int	i, j;
+
+	if (!only(t->id, ALNUM ".-", sizeof(t->id)))
+		return "id";
+	if (strcmp(t->phase, "planned") && strcmp(t->phase, "backed-up") &&
+	    strcmp(t->phase, "installing") && strcmp(t->phase, "rebuilt") &&
+	    strcmp(t->phase, "done"))
+		return "phase";
+	if (strcmp(t->phase, "done") ? t->outcome[0] != '\0' :
+	    strcmp(t->outcome, "installed") && strcmp(t->outcome, "rolled-back"))
+		return "outcome";
+	if (t->recovering < 0 || t->recovering > t->n + 1)
+		return "recovering";
+	if (!valid_initrd(t->initrd))
+		return "initrd";
+	if (prep_mkpath(want, "%s.mhvtl-bak.%s", t->initrd, t->id) ||
+	    strcmp(want, t->initrd_backup))
+		return "initrd-backup";
+	for (i = 0; i < t->n; i++) {
+		const struct txn_file *f = &t->f[i];
+
+		if (!is_target(f->path))
+			return "file";
+		for (j = 0; j < i; j++)
+			if (!strcmp(t->f[j].path, f->path))
+				return "file";
+		if ((f->existed | f->installed) & ~1 || f->mode > 07777)
+			return "existed, installed or mode";
+		if (prep_mkpath(want, "%s.mhvtl-new.%s", f->path, t->id) ||
+		    strcmp(want, f->staged))
+			return "staged";
+		if (f->existed ?
+		    prep_mkpath(want, "%s.mhvtl-bak.%s", f->path, t->id) ||
+		    strcmp(want, f->backup) : f->backup[0] != '\0')
+			return "backup";
+		if (strncmp(f->sum, "fnv1a64:", 8) ||
+		    !only(f->sum + 8, "0123456789abcdef", 17) ||
+		    strlen(f->sum) != 24)
+			return "new";
+		for (j = 0; f->selinux[j]; j++)
+			if (f->selinux[j] <= ' ' || f->selinux[j] > '~')
+				return "selinux";
+	}
+	return NULL;
 }
 
 /* 0 read; 1 no manifest; -1 unreadable or not valid, why in errbuf */
@@ -423,7 +514,8 @@ static int txn_load(struct txn *t, char *errbuf, size_t errlen)
 	ssize_t		 k;
 	FILE		*fp;
 	struct txn_file	*f = NULL;
-	int		 i, ln = 0, end = 0, bad = 0;
+	const char	*why = NULL;
+	int		 ln = 0, end = 0, bad = 0;
 	struct stat	 st;
 
 	memset(t, 0, sizeof(*t));
@@ -476,13 +568,11 @@ static int txn_load(struct txn *t, char *errbuf, size_t errlen)
 		} else if (!strcmp(line, "recovering")) {
 			bad = sscanf(v, "%d", &t->recovering) != 1;
 		} else if (!strcmp(line, "initrd")) {
-			bad = !valid_path(v);
 			snprintf(t->initrd, sizeof(t->initrd), "%s", v);
 		} else if (!strcmp(line, "initrd-backup")) {
-			bad = !valid_path(v);
 			snprintf(t->initrd_backup, sizeof(t->initrd_backup), "%s", v);
 		} else if (!strcmp(line, "file")) {
-			if (t->n == PLAN_FILES || !valid_path(v)) {
+			if (t->n == PLAN_FILES) {
 				bad = 1;
 				break;
 			}
@@ -500,11 +590,9 @@ static int txn_load(struct txn *t, char *errbuf, size_t errlen)
 			snprintf(f->selinux, sizeof(f->selinux), "%s",
 				 strcmp(v, "-") ? v : "");
 		} else if (!strcmp(line, "backup")) {
-			bad = strcmp(v, "-") && !valid_path(v);
 			snprintf(f->backup, sizeof(f->backup), "%s",
 				 strcmp(v, "-") ? v : "");
 		} else if (!strcmp(line, "staged")) {
-			bad = !valid_path(v);
 			snprintf(f->staged, sizeof(f->staged), "%s", v);
 		} else if (!strcmp(line, "new")) {
 			snprintf(f->sum, sizeof(f->sum), "%s", v);
@@ -516,19 +604,17 @@ static int txn_load(struct txn *t, char *errbuf, size_t errlen)
 	}
 	free(line);
 	fclose(fp);
-	if (!bad && (!end || !t->id[0] || !t->initrd[0] ||
-		     !t->initrd_backup[0] ||
-		     (strcmp(t->phase, "planned") &&
-		      strcmp(t->phase, "backed-up") &&
-		      strcmp(t->phase, "installing") &&
-		      strcmp(t->phase, "rebuilt") && strcmp(t->phase, "done"))))
+	if (!bad && !end)
 		bad = 1;
-	for (i = 0; !bad && i < t->n; i++)
-		bad = !t->f[i].staged[0] || !t->f[i].sum[0] ||
-		      (t->f[i].existed && !t->f[i].backup[0]);
 	if (bad) {
 		prep_set_err(errbuf, errlen, "%s is not a valid fc-prepare record (line %d)",
 			path, ln);
+		return -1;
+	}
+	why = txn_check(t);
+	if (why) {
+		prep_set_err(errbuf, errlen, "%s is not a record fc-prepare --apply writes (%s); nothing done",
+			path, why);
 		return -1;
 	}
 	return 0;
@@ -853,6 +939,12 @@ static int run_initrd(FILE *out, const struct prep_plan *pl,
 	if (pid < 0)
 		return -1;
 	if (!pid) {
+		/*
+		 * The tool keeps the lock until it exits, so a --recover after
+		 * this process died waits for it instead of racing it
+		 */
+		if (t->lock >= 0 && fcntl(t->lock, F_SETFD, 0))
+			_exit(127);
 		execv(tool, (char *const *)argv);
 		_exit(127);
 	}
@@ -1009,8 +1101,8 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 		/* Nothing else written: no manifest either */
 		if (!real(p, TXN_PATH)) {
 			unlink(p);
-			strcat(p, ".tmp");
-			unlink(p);
+			if (!prep_mkpath(p, "%s%s.tmp", fab_prep_root, TXN_PATH))
+				unlink(p);
 		}
 		return 1;
 	}
@@ -1177,6 +1269,7 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 	if (!ret)
 		snprintf(old_id, sizeof(old_id), "%s", t->id);
 	memset(t, 0, sizeof(*t));
+	t->lock = lock;
 
 	ret = prep_text(ports, n, listed, n_listed, &pl, &text, errbuf, errlen);
 	if (ret) {
@@ -1276,11 +1369,12 @@ int fab_fc_prepare_recover(FILE *out, char *errbuf, size_t errlen)
 	}
 	real(p, TXN_PATH);
 	ret = txn_load(t, errbuf, errlen);
+	t->lock = lock;
 	if (ret) {
 		if (ret > 0) {
 			/* A manifest write torn before its rename */
-			strcat(p, ".tmp");
-			unlink(p);
+			if (!prep_mkpath(p, "%s%s.tmp", fab_prep_root, TXN_PATH))
+				unlink(p);
 			fprintf(out, "nothing to recover\n");
 		}
 		ret = ret > 0 ? 0 : 1;
