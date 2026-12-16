@@ -171,7 +171,7 @@ static int discover(struct prep_port *pp, char *errbuf, size_t errlen)
 static void use_err(struct uses *u, const char *path)
 {
 	if (!u->err[0])
-		snprintf(u->err, sizeof(u->err), "%s: %s", path, strerror(errno));
+		snprintf(u->err, sizeof(u->err), "%.200s: %s", path, strerror(errno));
 }
 
 static void use_add(struct uses *u, const char *fmt, ...)
@@ -288,6 +288,45 @@ static void use_disk(struct uses *u, const char *dir, const char *name)
 	closedir(d);
 }
 
+/*
+ * The name in dir (a LUN's scsi_tape/ or scsi_changer/) that is prefix and
+ * digits, st0 not nst0a: 0, or -1
+ */
+static int class_name(const char *dir, const char *prefix, char *name,
+		      size_t len)
+{
+	DIR		*d = opendir(dir);
+	struct dirent	*e;
+	size_t		 k = strlen(prefix);
+	int		 ret = -1;
+
+	while (d && ret && (e = readdir(d))) {
+		if (strncmp(e->d_name, prefix, k) || !e->d_name[k] ||
+		    e->d_name[k + strspn(e->d_name + k, "0123456789")])
+			continue;
+		snprintf(name, len, "%.63s", e->d_name);
+		ret = 0;
+	}
+	if (d)
+		closedir(d);
+	return ret;
+}
+
+/* A LUN of target tdir without a block device: a tape, a changer, ... */
+static void use_lun(struct uses *u, const char *tdir, const char *lun)
+{
+	char p[PATHLEN], name[64];
+
+	if (!prep_mkpath(p, "%s/%s/scsi_tape", tdir, lun) &&
+	    !class_name(p, "st", name, sizeof(name)))
+		use_add(u, "SCSI device %s (tape %s)", lun, name);
+	else if (!prep_mkpath(p, "%s/%s/scsi_changer", tdir, lun) &&
+		 !class_name(p, "sch", name, sizeof(name)))
+		use_add(u, "SCSI device %s (changer %s)", lun, name);
+	else
+		use_add(u, "SCSI device %s", lun);
+}
+
 /* tdir is a SCSI target: <lun>/block/<disk> for each of its LUNs */
 static void use_target(struct uses *u, const char *tdir)
 {
@@ -300,13 +339,15 @@ static void use_target(struct uses *u, const char *tdir)
 		return;
 	}
 	while ((e = readdir(d))) {
-		/* A LUN without block/ (a tape, a changer) holds no disk */
 		if (!strchr(e->d_name, ':') ||
 		    prep_mkpath(p, "%s/%s/block", tdir, e->d_name))
 			continue;
+		/* Any other LUN, a tape or a changer, is in use too */
 		if (!(b = opendir(p))) {
 			if (errno != ENOENT)
 				use_err(u, p);
+			else
+				use_lun(u, tdir, e->d_name);
 			continue;
 		}
 		while ((f = readdir(b))) {
@@ -359,7 +400,90 @@ static void use_host(struct uses *u, const char *hostdir)
 		closedir(r);
 	}
 	closedir(d);
+}
+
+/*
+ * FC-NVMe controllers this port is the host side of: /sys/class/nvme/X
+ * with transport "fc" and address "...,host_traddr=nn-0x...:pn-0x<wwpn>"
+ * (nvme-fc, nvme_fc_get_address()), and their namespaces
+ */
+static void use_nvme(struct uses *u, const char *wwn)
+{
+	char		 p[PATHLEN], v[256], want[32], hex[17], *h;
+	DIR		*d, *c;
+	struct dirent	*e, *f;
+	int		 i, k = 0;
+
+	for (i = 0; wwn[i] && k < 16; i++)
+		if (wwn[i] != ':')
+			hex[k++] = wwn[i];
+	hex[k] = '\0';
+	snprintf(want, sizeof(want), "pn-0x%s", hex);
+	if (prep_mkpath(p, "%s/class/nvme", sysfs_root))
+		return;
+	if (!(d = opendir(p))) {
+		if (errno != ENOENT)
+			use_err(u, p);
+		return;
+	}
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.' ||
+		    prep_mkpath(p, "%s/class/nvme/%s/transport", sysfs_root,
+				e->d_name))
+			continue;
+		if (fab_read(p, v, sizeof(v))) {
+			use_err(u, p);
+			continue;
+		}
+		if (strcmp(v, "fc") ||
+		    prep_mkpath(p, "%s/class/nvme/%s/address", sysfs_root,
+				e->d_name))
+			continue;
+		if (fab_read(p, v, sizeof(v))) {
+			use_err(u, p);
+			continue;
+		}
+		h = strstr(v, "host_traddr=");
+		if (!h || !strstr(h, want))
+			continue;
+		use_add(u, "NVMe controller %s", e->d_name);
+		/* nvme0n1, or nvme0c0n1 under native multipath */
+		if (prep_mkpath(p, "%s/class/nvme/%s", sysfs_root, e->d_name) ||
+		    !(c = opendir(p))) {
+			use_err(u, p);
+			continue;
+		}
+		while ((f = readdir(c))) {
+			char ns[PATHLEN];
+
+			if (strncmp(f->d_name, e->d_name, strlen(e->d_name)) ||
+			    !strchr(f->d_name + strlen(e->d_name), 'n') ||
+			    prep_mkpath(ns, "%s/%s", p, f->d_name))
+				continue;
+			use_disk(u, ns, f->d_name);
+		}
+		closedir(c);
+	}
+	closedir(d);
+}
+
+/* What uses port pp: SCSI devices behind its host, FC-NVMe, sorted */
+static void use_port(struct uses *u, const struct prep_port *pp)
+{
+	use_host(u, pp->hostdir);
+	use_nvme(u, pp->wwn);
 	qsort(u->line, u->n, USE_LEN, cmp_str);
+}
+
+/* The uses of u as one "; "-separated line */
+static void use_list(const struct uses *u, char *list, size_t len)
+{
+	int i;
+
+	list[0] = '\0';
+	for (i = 0; i < u->n; i++)
+		snprintf(list + strlen(list), len - strlen(list), "%s%s",
+			 i ? "; " : "", u->line[i]);
 }
 
 static char *read_all(const char *path)
@@ -598,6 +722,7 @@ static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *
 		       const char *state)
 {
 	struct uses	*u = calloc(1, sizeof(*u));
+	char		 p[PATHLEN], v[64];
 	int		 i;
 
 	fprintf(out, "  %s %s %s %s %s: %s\n", pp->wwn, pp->host, pp->pci,
@@ -606,18 +731,22 @@ static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *
 		refuse(pl, "%s: out of memory", pp->wwn);
 		return;
 	}
-	use_host(u, pp->hostdir);
+	use_port(u, pp);
 	for (i = 0; i < u->n; i++)
 		fprintf(out, "    in use: %s\n", u->line[i]);
+	/* Remote ports of a port that is not Online may be gone from sysfs */
+	if (!prep_mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root,
+			 pp->host) && !fab_read(p, v, sizeof(v)) &&
+	    strcmp(v, "Online"))
+		fprintf(out, "    note: port_state %s: what sits behind it may not be listed\n",
+			v);
 	if (u->err[0]) {
 		refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 		       pp->wwn, u->err);
 	} else if (u->n) {
-		char list[512] = "";
+		char list[512];
 
-		for (i = 0; i < u->n; i++)
-			snprintf(list + strlen(list), sizeof(list) - strlen(list),
-				 "%s%s", i ? "; " : "", u->line[i]);
+		use_list(u, list, sizeof(list));
 		refuse(pl, "%s: in use behind %s: %s", pp->wwn, pp->host, list);
 	}
 	free(u);
@@ -671,14 +800,17 @@ static int unlisted_qla(const char (*listed)[FAB_WWN_MAX], int n_listed,
 }
 
 /*
- * qlini_mode=disabled makes every qla2xxx port a target, also the listed
- * ones not in pp (fabrics.conf FC ports left out by --port): --apply
- * refuses when one can't be discovered or has something behind it
+ * A module-wide qlini_mode changes every qla2xxx port, also those not in
+ * pp: listed ones (fabrics.conf FC ports left out by --port) become
+ * targets, unlisted ones go to dual mode. --apply refuses when one can't
+ * be discovered or has something behind it; for an unlisted one in dual
+ * mode, --force-dual accepts that.
  */
-static void check_siblings(struct prep_plan *pl, const struct prep_port *pp,
-			   int n)
+static void check_siblings(struct prep_plan *pl, FILE *out,
+			   const struct prep_port *pp, int n,
+			   const char (*listed)[FAB_WWN_MAX], int n_listed)
 {
-	char		 p[PATHLEN], v[64], l[PATHLEN];
+	char		 p[PATHLEN], v[64], l[PATHLEN], list[512];
 	DIR		*d;
 	struct dirent	*e;
 	struct prep_port q;
@@ -718,13 +850,20 @@ static void check_siblings(struct prep_plan *pl, const struct prep_port *pp,
 			refuse(pl, "out of memory");
 			break;
 		}
-		use_host(u, q.hostdir);
+		use_port(u, &q);
+		use_list(u, list, sizeof(list));
 		if (u->err[0])
 			refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 			       q.wwn, u->err);
-		else if (u->n)
+		else if (u->n && is_listed(q.wwn, listed, n_listed))
 			refuse(pl, "%s (%s) would become a target too, and %s sits behind it",
-			       q.wwn, q.host, u->line[0]);
+			       q.wwn, q.host, list);
+		else if (u->n && !pl->force_dual)
+			refuse(pl, "%s (%s) would change to dual mode, and %s sits behind it; --force-dual accepts that",
+			       q.wwn, q.host, list);
+		else if (u->n)
+			fprintf(out, "  --force-dual: %s (%s) changes to dual mode with %s behind it\n",
+				q.wwn, q.host, list);
 		free(u);
 	}
 	closedir(d);
@@ -796,8 +935,7 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 		if (unlisted && no_hmode)
 			refuse(pl, "qlini_mode would change for %s too, not in fabrics.conf FC or --port, and dual mode can't keep it initiator: this kernel has no per-host qlini_mode",
 			       sib);
-		else if (!unlisted)
-			check_siblings(pl, pp, n);
+		check_siblings(pl, out, pp, n, listed, n_listed);
 		fprintf(out, "  module options:\n");
 		put_line(pl, out, QLA_CONF, 0, unlisted ?
 			 "options qla2xxx qlini_mode=dual" :

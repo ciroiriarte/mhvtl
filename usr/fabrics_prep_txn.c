@@ -1050,6 +1050,7 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 	/* The same ports, the same steps, the same files as when planned */
 	memset(&pl2, 0, sizeof(pl2));
 	pl2.apply = 1;
+	pl2.force_dual = pl->force_dual;
 	rc = prep_text(ports, n, listed, n_listed, &pl2, &text2, errbuf, errlen);
 	fp2 = rc ? NULL : fingerprint(text2, &pl2);
 	free(text2);
@@ -1140,7 +1141,7 @@ void prep_txn_warn(FILE *out)
 
 int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 			 const char (*listed)[FAB_WWN_MAX], int n_listed,
-			 char *errbuf, size_t errlen)
+			 unsigned flags, char *errbuf, size_t errlen)
 {
 	struct prep_plan	 pl;
 	struct txn		*t;
@@ -1155,6 +1156,7 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 	errbuf[0] = '\0';
 	memset(&pl, 0, sizeof(pl));
 	pl.apply = 1;
+	pl.force_dual = !!(flags & FAB_PREP_FORCE_DUAL);
 	t = calloc(1, sizeof(*t));
 	if (!t)
 		return 1;

@@ -436,15 +436,17 @@ int fab_fc_prepare(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
  * fc-prepare --apply: what fab_fc_prepare() prints, then write the files
  * it names and rebuild the initrd, in a transaction recorded in
  * <fab_prep_root>/var/lib/mhvtl/fc-prepare.txn. Refuses what it can't do
- * safely: a disk, dm map or mount behind a port, a port that would change
- * without being listed, an unknown initrd tool. Never touches the running
+ * safely: a SCSI device, dm map, mount or FC-NVMe controller behind a port
+ * it changes (behind an unlisted port only going to dual mode,
+ * FAB_PREP_FORCE_DUAL accepts it), an unknown initrd tool. Never touches the running
  * system otherwise. 0 installed (or nothing to install); 1 error, nothing
  * written; 2 refused; 5 rolled back; 6 rollback incomplete, the manual
  * steps printed.
  */
+#define FAB_PREP_FORCE_DUAL	1	/* accept use behind unlisted dual ports */
 int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 			 const char (*listed)[FAB_WWN_MAX], int n_listed,
-			 char *errbuf, size_t errlen);
+			 unsigned flags, char *errbuf, size_t errlen);
 /*
  * fc-prepare --recover: finish an interrupted --apply by its manifest
  * phase, idempotently. 0 recovered (or nothing to recover); 1 error;

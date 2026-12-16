@@ -30,6 +30,7 @@ enum distro { DISTRO_UNKNOWN, DISTRO_DEBIAN, DISTRO_DRACUT };
  */
 struct prep_plan {
 	int		apply;
+	int		force_dual;	/* FAB_PREP_FORCE_DUAL */
 	int		n;
 	struct {
 		char	 path[128];	/* as printed: /etc/... */

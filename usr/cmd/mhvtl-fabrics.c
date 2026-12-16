@@ -36,7 +36,8 @@ static void usage(const char *prog)
 		"Usage: %s [-c fabrics.conf] [-d device.conf] [-w seconds] [-f]\n"
 		"          [--fence-timeout seconds] [--force-clear wwpn acl]\n"
 		"          check|apply|remove|status|adopt wwpn|\n"
-		"          fc-prepare [--apply] [--port wwpn]...|fc-prepare --recover\n"
+		"          fc-prepare [--apply [--force-dual]] [--port wwpn]...|\n"
+		"          fc-prepare --recover\n"
 		"  -c FILE  fabric configuration (default " MHVTL_CONFIG_PATH "/fabrics.conf)\n"
 		"  -d FILE  device configuration (default " MHVTL_CONFIG_PATH "/device.conf)\n"
 		"  -w SECS  apply: wait this long for the TCMU backstores\n"
@@ -53,6 +54,9 @@ static void usage(const char *prog)
 		"           fc-prepare: this port instead of the FC record's,\n"
 		"           repeatable\n"
 		"  --apply  fc-prepare: write the files and rebuild the initrd\n"
+		"  --force-dual\n"
+		"           fc-prepare --apply: accept storage behind unlisted\n"
+		"           qla2xxx ports going to dual mode\n"
 		"  --recover\n"
 		"           fc-prepare: roll back an interrupted --apply\n",
 		prog);
@@ -283,7 +287,8 @@ static int lock_state(void)
  * fab_fc_prepare_apply().
  */
 static int fc_prepare(const char *conf_path, struct fab_conf *conf,
-		      const char (*ports)[FAB_WWN_MAX], int n_ports, int apply)
+		      const char (*ports)[FAB_WWN_MAX], int n_ports, int apply,
+		      unsigned flags)
 {
 	char	(*listed)[FAB_WWN_MAX];
 	char	 err[512] = "";
@@ -316,11 +321,18 @@ static int fc_prepare(const char *conf_path, struct fab_conf *conf,
 	memcpy(listed, conf->fc_ports, conf->n_fc_ports * sizeof(*listed));
 	memcpy(listed + conf->n_fc_ports, ports, n_ports * sizeof(*ports));
 	n_listed = conf->n_fc_ports + n_ports;
-	ret = (apply ? fab_fc_prepare_apply : fab_fc_prepare)(stdout,
-			n_ports ? ports : (const char (*)[FAB_WWN_MAX])conf->fc_ports,
-			n_ports ? n_ports : conf->n_fc_ports,
-			(const char (*)[FAB_WWN_MAX])listed, n_listed,
-			err, sizeof(err));
+	if (apply)
+		ret = fab_fc_prepare_apply(stdout, n_ports ? ports :
+				(const char (*)[FAB_WWN_MAX])conf->fc_ports,
+				n_ports ? n_ports : conf->n_fc_ports,
+				(const char (*)[FAB_WWN_MAX])listed, n_listed,
+				flags, err, sizeof(err));
+	else
+		ret = fab_fc_prepare(stdout, n_ports ? ports :
+				(const char (*)[FAB_WWN_MAX])conf->fc_ports,
+				n_ports ? n_ports : conf->n_fc_ports,
+				(const char (*)[FAB_WWN_MAX])listed, n_listed,
+				err, sizeof(err));
 	free(listed);
 	if (apply) {
 		if (ret)
@@ -345,6 +357,7 @@ int main(int argc, char *argv[])
 	struct fab_conf	*conf;
 	int		 opt, n, ret = 0, lock = -1, nargs = 1, n_ports = 0;
 	int		 apply = 0, recover = 0;
+	unsigned	 prep_flags = 0;
 	char		 ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
 	static const struct option longopts[] = {
 		{ "fence-timeout", required_argument, NULL, 'T' },
@@ -352,6 +365,7 @@ int main(int argc, char *argv[])
 		{ "port", required_argument, NULL, 'P' },
 		{ "apply", no_argument, NULL, 'A' },
 		{ "recover", no_argument, NULL, 'R' },
+		{ "force-dual", no_argument, NULL, 'D' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -398,6 +412,9 @@ int main(int argc, char *argv[])
 		case 'R':
 			recover = 1;
 			break;
+		case 'D':
+			prep_flags |= FAB_PREP_FORCE_DUAL;
+			break;
 		case 'c':
 			snprintf(conf_path, sizeof(conf_path), "%s", optarg);
 			break;
@@ -431,7 +448,7 @@ int main(int argc, char *argv[])
 	}
 	cmd = argv[optind];
 	if (((n_ports || apply || recover) && strcmp(cmd, "fc-prepare")) ||
-	    (recover && (apply || n_ports))) {
+	    (recover && (apply || n_ports)) || (prep_flags && !apply)) {
 		usage(argv[0]);
 		return 1;
 	}
@@ -535,7 +552,8 @@ int main(int argc, char *argv[])
 				err);
 	} else if (!strcmp(cmd, "fc-prepare")) {
 		ret = fc_prepare(conf_path, conf,
-				 (const char (*)[FAB_WWN_MAX])ports, n_ports, apply);
+				 (const char (*)[FAB_WWN_MAX])ports, n_ports, apply,
+				 prep_flags);
 	} else if (!strcmp(cmd, "status")) {
 		if (load(conf_path, dev_path, conf, 1))
 			ret = 1;

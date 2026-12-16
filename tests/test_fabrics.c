@@ -4690,6 +4690,7 @@ void test_prep_holders(void)
 #define NEW_RULES	"ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:09:00.0\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"\n"
 
 static const char PORTS_BE[][FAB_WWN_MAX] = { FC_B, FC_E };
+static unsigned apply_flags;
 
 /* root/rel, malloc'd, or NULL when it can't be read */
 static char *slurp_rel(const char *rel)
@@ -4787,6 +4788,7 @@ static void apply_teardown(void)
 	fab_prep_initrd_cmd[0] = fab_prep_kill_at[0] = '\0';
 	fab_prep_fail_at[0] = fab_prep_txn_id[0] = '\0';
 	fab_prep_hook = NULL;
+	apply_flags = 0;
 	prep_teardown();
 }
 
@@ -4818,8 +4820,8 @@ static int apply_ports(const char (*ports)[FAB_WWN_MAX], int n,
 	fp = open_memstream(text, &len);
 	TEST_ASSERT(fp != NULL);
 	err[0] = '\0';
-	rc = fab_fc_prepare_apply(fp, ports, n, listed, n_listed, err,
-				  sizeof(err));
+	rc = fab_fc_prepare_apply(fp, ports, n, listed, n_listed, apply_flags,
+				  err, sizeof(err));
 	fclose(fp);
 	return rc;
 }
@@ -4862,7 +4864,7 @@ static int killed_at(const char *at, int recover)
 
 		snprintf(fab_prep_kill_at, sizeof(fab_prep_kill_at), "%s", at);
 		_exit(recover ? fab_fc_prepare_recover(fp, err, sizeof(err)) :
-		      fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, err,
+		      fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, 0, err,
 					   sizeof(err)));
 	}
 	TEST_ASSERT(waitpid(pid, &st, 0) == pid);
@@ -5046,12 +5048,72 @@ void test_prep_apply_refused_in_use(void)
 		apply_teardown();
 	}
 
-	/* A tape behind the host (no block/) is not in use: installed */
+	/* Any SCSI device counts: a tape, a changer, an unknown type */
 	apply_fixture(OS_DEBIAN);
 	put_file(LUN7 "/scsi_tape/st0/dev", "9:0\n");
+	put_file(LUN7 "/scsi_tape/nst0a/dev", "9:224\n");
+	put_file(LUN7 "/../7:0:0:1/scsi_changer/sch0/dev", "86:0\n");
+	put_file(LUN7 "/../7:0:0:2/type", "3\n");
+	expect_refused(FC_B ": in use behind host7: SCSI device 7:0:0:0 (tape st0); SCSI device 7:0:0:1 (changer sch0); SCSI device 7:0:0:2");
+	/* Print mode lists them */
+	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 0);
+	TEST_CHECK_(strstr(out, "    in use: SCSI device 7:0:0:0 (tape st0)\n") != NULL, "%s", out);
+	free(out);
+	apply_teardown();
+
+	/* A port that is not Online: noted, its remote ports may be hidden */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 0);
+	TEST_CHECK_(strstr(out, "not a target\n    note: port_state Linkdown: what sits behind it may not be listed\n") != NULL,
+		    "%s", out);
+	free(out);
+	apply_teardown();
+}
+
+#define NVME0	"sys/class/nvme/nvme0"
+
+/* An FC-NVMe controller over the port (nvme-fc's address attribute) */
+static void fake_nvme(const char *transport, const char *pn)
+{
+	char a[256];
+
+	put_file(NVME0 "/transport", transport);
+	snprintf(a, sizeof(a), "traddr=nn-0x200000109b8a2001:pn-0x100000109b8a2001,host_traddr=nn-0x2000000000000001:pn-0x%s\n",
+		 pn);
+	put_file(NVME0 "/address", a);
+	put_file(NVME0 "/nvme0n1/size", "0\n");
+}
+
+/* FC-NVMe behind a listed port, or behind the efct function to move */
+void test_prep_apply_refused_nvme(void)
+{
+	char *out;
+
+	apply_fixture(OS_DEBIAN);
+	fake_nvme("fc\n", "200134800d2051a9");
+	put_file("proc/self/mounts", "/dev/nvme0n1 /srv xfs rw 0 0\n");
+	expect_refused(FC_B ": in use behind host7: NVMe controller nvme0; disk nvme0n1; nvme0n1 mounted on /srv");
+	apply_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	fake_nvme("fc\n", "10000090facc8d7c");
+	expect_refused(FC_E ": in use behind host9: NVMe controller nvme0; disk nvme0n1");
+	apply_teardown();
+
+	/* Another port's controller, or NVMe/TCP: not this port's */
+	apply_fixture(OS_DEBIAN);
+	fake_nvme("fc\n", "2001000000000099");
+	put_file("sys/class/nvme/nvme1/transport", "tcp\n");
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
 	free(out);
 	TEST_CHECK(installed());
+	apply_teardown();
+
+	/* A transport that can't be read: what uses the port is unknown */
+	apply_fixture(OS_DEBIAN);
+	put_file(NVME0 "/address", "x\n");
+	expect_refused("nvme0/transport: No such file or directory, so what uses it is unknown");
 	apply_teardown();
 }
 
@@ -5080,6 +5142,33 @@ void test_prep_apply_refused(void)
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
 	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
 	free(out);
+	apply_teardown();
+
+	/*
+	 * The unlisted sibling going to dual mode has a disk: refused, unless
+	 * --force-dual, which skips only that check
+	 */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/class/scsi_host/host7/qlini_mode",
+		 "Supported options: enabled | disabled | dual | exclusive\n"
+		 "Current selection: enabled\n");
+	put_file("sys/devices/pci0000:00/0000:08:00.0/host8/rport-8:0-0/target8:0:0/8:0:0:0/block/sdc/size", "0\n");
+	expect_refused(FC_C " (host8) would change to dual mode, and disk sdc sits behind it; --force-dual accepts that");
+	apply_flags = FAB_PREP_FORCE_DUAL;
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  --force-dual: " FC_C " (host8) changes to dual mode with disk sdc behind it\n") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
+	apply_teardown();
+
+	/* --force-dual never covers a listed port */
+	apply_fixture(OS_DEBIAN);
+	apply_flags = FAB_PREP_FORCE_DUAL;
+	put_file(LUN7 "/block/sdb/size", "0\n");
+	expect_refused(FC_B ": in use behind host7: disk sdb");
 	apply_teardown();
 
 	/*
@@ -5617,6 +5706,7 @@ TEST_LIST = {
 	{ "prep_apply_golden", test_prep_apply_golden },
 	{ "prep_apply_refused_in_use", test_prep_apply_refused_in_use },
 	{ "prep_apply_refused", test_prep_apply_refused },
+	{ "prep_apply_refused_nvme", test_prep_apply_refused_nvme },
 	{ "prep_apply_revalidate", test_prep_apply_revalidate },
 	{ "prep_apply_rollback", test_prep_apply_rollback },
 	{ "prep_apply_killed", test_prep_apply_killed },
