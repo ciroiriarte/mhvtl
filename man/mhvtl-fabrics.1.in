@@ -8,8 +8,10 @@ mhvtl-fabrics \- export mhvtl devices to remote initiators over iSCSI
 \fBcheck\fR|\fBapply\fR|\fBremove\fR|\fBstatus\fR|\fBadopt\fR \fIwwpn\fR
 .br
 .B mhvtl-fabrics
-[\fB\-c\fR \fIfabrics.conf\fR] [\fB\-\-port\fR \fIwwpn\fR]...
+[\fB\-c\fR \fIfabrics.conf\fR] [\fB\-\-apply\fR] [\fB\-\-port\fR \fIwwpn\fR]...
 \fBfc-prepare\fR
+.br
+.B mhvtl-fabrics \-\-recover fc-prepare
 .SH DESCRIPTION
 With the TCMU backend, \fBmhvtl_tcmu_handler\fR creates a LIO user backstore
 for every library and drive (\fBcore/user_0/lib\fIID\fR and
@@ -122,6 +124,30 @@ kernel without \fBtcm_qla2xxx\fR (EL9, see \fBFIBRE CHANNEL\fR).
 A port whose WWPN no fc_host has, or whose chain (SCSI host, PCI
 function, driver, PCI ID) can't be read, refuses the whole run with exit
 2 and prints nothing.
+A warning comes first while an \fB\-\-apply\fR transaction is unfinished.
+.IP
+With \fB\-\-apply\fR it prints the same, then writes the files those
+lines write, with the same bytes (a newline is added first to a file
+whose last line lacks one), and rebuilds the initrd of the running kernel
+(\fBupdate-initramfs \-u \-k\fR \fIrelease\fR, or \fBdracut \-f\fR
+\fIimage release\fR; run directly, without a shell). It runs nothing
+else: the per-host \fBqlini_mode\fR writes, \fBmodprobe\fR and the
+commands that move a port to \fBefct\fR stay for the user, or the reboot.
+A file whose content would not change is left alone; with nothing to
+write and no rebuild it says \fBnothing to install\fR. It refuses (exit
+2, nothing written) when a disk, partition, dm map, LVM volume or mount
+sits behind a port it changes, also behind a \fBqla2xxx\fR port of the
+\fBFC\fR record that \fBqlini_mode=disabled\fR changes although
+\fB\-\-port\fR left it out; when a directory of that chain can't be
+read; when an unlisted \fBqla2xxx\fR port must stay initiator but the
+kernel has no per-host \fBqlini_mode\fR; for a port no target driver
+takes; when \fBtcm_qla2xxx\fR or \fBefct\fR is not built for the
+kernel; when the distribution, its initrd (\fI/boot/initrd.img-release\fR,
+or for dracut \fI/boot/initramfs-release.img\fR or
+\fI/boot/initrd-release\fR) or a target that is not a regular file
+leaves the result unclear; and while an earlier transaction is
+unfinished. See \fBFC-PREPARE TRANSACTION\fR for the steps, the undo and
+\fB\-\-recover\fR.
 .TP
 .B status
 Print the state of each configured target as one JSON object: whether it
@@ -202,6 +228,13 @@ Only once the step it names is known to have ended.
 .BI \-\-port " wwpn"
 For \fBfc-prepare\fR: this port instead of those of the \fBFC\fR
 record, repeatable, up to 16.
+.TP
+.B \-\-apply
+For \fBfc-prepare\fR: write the files and rebuild the initrd.
+.TP
+.B \-\-recover
+For \fBfc-prepare\fR: roll back the transaction an interrupted
+\fB\-\-apply\fR left; nothing else is read.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -212,7 +245,10 @@ initiator was still logged in (\fBacl_retained\fR in \fBstatus\fR).
 Failure. \fBapply\fR stops at the first error.
 .TP
 .B 2
-\fBfc-prepare\fR refused: discovery of a port was incomplete.
+\fBfc-prepare\fR refused: discovery of a port was incomplete. With
+\fB\-\-apply\fR also any refusal above, an unfinished transaction, a
+topology or file change found after the backups (nothing installed), or
+another \fBfc-prepare\fR holding the lock.
 .TP
 .B 3
 \fBapply\fR refused, changing nothing, to keep persistent reservation
@@ -235,8 +271,18 @@ counts it as success, so the other ports keep serving.
 ACLs of initiators still logged in were kept, and stay in the state file
 for the next \fBremove\fR or \fBapply\fR. A target whose fence step never
 returned is kept as it is.
+.TP
+.B 5
+\fBfc-prepare \-\-apply\fR failed after its first write, and was rolled
+back: the files and the initrd are as before.
+.TP
+.B 6
+\fBfc-prepare \-\-apply\fR or \fB\-\-recover\fR could not finish the
+rollback; the commands that would are printed, and the transaction stays
+unfinished for \fB\-\-recover\fR.
 .PP
 When several apply, \fBapply\fR exits with the first of 1, 3, 4.
+\fBfc-prepare \-\-apply\fR exits 1 only when nothing was written.
 .SH FIBRE CHANNEL
 Each FC port is exported by the fabric of the driver bound to its PCI
 function. \fBapply\fR checks each port first; one that can't be used is
@@ -354,11 +400,59 @@ state file and dropped when the step returns. A marker found later means a
 step never returned (a kernel hang): that ACL, or the whole target, is left
 alone and \fBstatus\fR shows \fBfence_stuck\fR, until a run finds the
 step done after all or \fB\-\-force\-clear\fR drops it.
+.SH FC-PREPARE TRANSACTION
+\fBfc-prepare \-\-apply\fR records each step in
+\fI/var/lib/mhvtl/fc-prepare.txn\fR before it takes it. Each update is
+a new file, \fBfsync\fR(2)ed and renamed over the old one, then the
+directory \fBfsync\fR(2)ed, so a crash leaves one version or the other
+whole (\fBrename\fR(2): the replacement is atomic). Its phases:
+.TP
+.B planned
+the files, the transaction id, and per file whether it existed, its
+mode, owner and SELinux context (\fBsecurity.selinux\fR, when set), its
+backup and the checksum of the new content; nothing written yet.
+.TP
+.B backed-up
+each existing file and the initrd copied to
+\fIpath\fB.mhvtl-bak.\fIid\fR, and the new files written beside their
+targets as \fIpath\fB.mhvtl-new.\fIid\fR with the original's mode,
+owner and context, all \fBfsync\fR(2)ed. Neither suffix matches the
+\fB*.conf\fR and \fB*.rules\fR names \fBmodprobe.d\fR(5),
+\fBudev\fR(7) and \fBdracut.conf\fR(5) read. Then discovery runs
+again: any change ends the transaction, its copies deleted, exit 2.
+.TP
+.B installing
+each new file renamed over its target, the directory \fBfsync\fR(2)ed
+before and after, the manifest marking it installed.
+.TP
+.B rebuilt
+the initrd rebuilt and \fBfsync\fR(2)ed.
+.TP
+.B done
+kept as the record of what to undo, whose commands are printed: remove
+the files that did not exist, copy back the backups and the previous
+initrd. The next transaction keeps it as \fIfc-prepare.txn.id\fR.
+.PP
+A failure after a write rolls back (exit 5): a file the transaction
+created is removed if it still holds what was written, the others and the
+initrd are restored from their backups, and the manifest says \fBdone\fR,
+\fBrolled-back\fR. \fB\-\-recover\fR finishes a transaction a crash
+stopped: in \fBplanned\fR it deletes the manifest and any copy already
+made; in \fBbacked-up\fR the staged files and the manifest, keeping the
+backups; in \fBinstalling\fR or \fBrebuilt\fR it rolls back. Each
+rollback step is recorded (\fBrecovering\fR \fIn\fR), so an interrupted
+rollback resumes there; running it again is harmless. Only a manifest and
+directory owned by root and writable by no one else are used. Backups
+stay; remove them by hand.
 .SH FILES
 .TP
 .I /run/mhvtl/fabrics.state
 The targets created by the last \fBapply\fR, so \fBremove\fR finds them even
 after their record was deleted, and the fence markers.
+.TP
+.I /var/lib/mhvtl/fc-prepare.txn
+The \fBfc-prepare \-\-apply\fR transaction, with \fIfc-prepare.lock\fR
+beside it; see \fBFC-PREPARE TRANSACTION\fR.
 .SH NOTES
 \fBmhvtl-fabrics.service\fR runs \fBapply\fR after \fBmhvtl.target\fR is up
 and \fBremove\fR before it stops. It is also part of
