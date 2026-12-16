@@ -111,11 +111,11 @@ test_log_volstat: test_log_volstat.c acutest.h
 	$(CC) $(CFLAGS) $(IFLAGS) -o $@ $<
 
 FABRICS_SRC = ../usr/fabrics_conf.c ../usr/fabrics_cfs.c ../usr/fabrics_nft.c \
-	../usr/fabrics_prep.c
-test_fabrics: test_fabrics.c acutest.h $(FABRICS_SRC) ../include/fabrics.h
+	../usr/fabrics_prep.c ../usr/fabrics_prep_txn.c
+test_fabrics: test_fabrics.c acutest.h $(FABRICS_SRC) ../include/fabrics.h ../include/fabrics_prep.h
 	$(CC) $(CFLAGS) $(IFLAGS) -o $@ test_fabrics.c $(FABRICS_SRC)
 
-test_fabrics_golden: test_fabrics_golden.c acutest.h $(FABRICS_SRC) ../include/fabrics.h
+test_fabrics_golden: test_fabrics_golden.c acutest.h $(FABRICS_SRC) ../include/fabrics.h ../include/fabrics_prep.h
 	$(CC) $(CFLAGS) $(IFLAGS) -o $@ test_fabrics_golden.c $(FABRICS_SRC) \
 		-Wl,--wrap=opendir,--wrap=readdir,--wrap=closedir
 
