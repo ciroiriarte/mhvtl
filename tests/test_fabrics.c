@@ -4785,6 +4785,8 @@ static void apply_fixture(const char *os)
 		"if [ \"$rc\" != 0 ]; then echo torn > \"$f\"; exit $rc; fi\n"
 		"if [ -e $d/" QLA_CONF " ] || [ -e $d/" RULES " ]; then\n"
 		"  echo 'new initrd' > \"$f\"\n"
+		"elif [ -e $d/initrd.stamp ]; then\n"
+		"  echo \"old initrd $(cat $d/initrd.stamp)\" > \"$f\"\n"
 		"else\n"
 		"  echo 'old initrd' > \"$f\"\n"
 		"fi\n", root);
@@ -5338,39 +5340,39 @@ void test_prep_apply_refused_options(void)
  */
 void test_prep_manifest_invalid(void)
 {
-	static const char *const bad[] = {
-		/* staged names a file outside the transaction */
-		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
-		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.bak\n"
-		"file /etc/modprobe.d/none.conf\nexisted 0\nmode 0644\nowner 0 0\n"
-		"selinux -\nbackup -\nstaged /etc/fstab\n"
-		"new fnv1a64:0000000000000000\ninstalled 0\nend\n",
-		/* the same with a target --apply writes, staged still foreign */
-		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
-		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.1\n"
-		"file /etc/modprobe.d/qla2xxx-target.conf\nexisted 0\nmode 0644\nowner 0 0\n"
-		"selinux -\nbackup -\nstaged /etc/fstab\n"
-		"new fnv1a64:0000000000000000\ninstalled 0\nend\n",
-		/* recovering out of range */
-		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering -3\n"
-		"initrd /boot/i\ninitrd-backup /boot/i.bak\n"
-		"file /etc/modprobe.d/x.conf\nexisted 0\nmode 0644\nowner 0 0\n"
-		"selinux -\nbackup -\nstaged /etc/modprobe.d/x.conf.new\n"
-		"new fnv1a64:0000000000000000\ninstalled 0\nend\n",
-		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 3\n"
-		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.1\nend\n",
-		/* an id that walks out of the directory, an initrd outside /boot */
-		"mhvtl-fc-prepare-txn 1\nid ../../etc/x\nphase planned\nrecovering 0\n"
-		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.../../etc/x\nend\n",
-		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
-		"initrd /etc/shadow\ninitrd-backup /etc/shadow.mhvtl-bak.1\nend\n",
+/* Everything else valid: each case below breaks one field */
+#define HEAD(id, rec) "mhvtl-fc-prepare-txn 1\nid " id "\nphase installing\nrecovering " rec "\n"
+#define TAIL(initrd, id) "initrd " initrd "\ninitrd-backup " initrd ".mhvtl-bak." id "\n" \
+	"release x\ntool update-initramfs\ncontent fnv1a64:0123456789abcdef\n" \
+	"initrd-mode 0600\ninitrd-owner 0 0\ninitrd-selinux -\ninitrd-new -\n"
+#define FILE_(path, staged, backup, existed) "file " path "\nexisted " existed \
+	"\nmode 0644\nowner 0 0\nselinux -\nbackup " backup "\nstaged " staged \
+	"\nnew fnv1a64:0000000000000000\ninstalled 1\n"
+	static const char *const bad[][2] = {
+		/* reviewer repro: a file --apply never writes, staged /etc/fstab */
+		{ HEAD("1", "0") TAIL("/boot/initrd.img-x", "1")
+		  FILE_("/etc/modprobe.d/none.conf", "/etc/fstab", "-", "0") "end\n", "(file)" },
+		/* a target --apply writes, staged still foreign */
+		{ HEAD("1", "0") TAIL("/boot/initrd.img-x", "1")
+		  FILE_("/etc/modprobe.d/qla2xxx-target.conf", "/etc/fstab", "-", "0") "end\n", "(staged)" },
+		/* reviewer repro: recovering -3, and past n+1 */
+		{ HEAD("1", "-3") TAIL("/boot/initrd.img-x", "1")
+		  FILE_("/etc/modprobe.d/qla2xxx-target.conf",
+			"/etc/modprobe.d/qla2xxx-target.conf.mhvtl-new.1", "-", "0") "end\n", "(recovering)" },
+		{ HEAD("1", "3") TAIL("/boot/initrd.img-x", "1") "end\n", "(recovering)" },
+		/* an id that walks out of the directory */
+		{ HEAD("../../etc/x", "0") TAIL("/boot/initrd.img-x", "../../etc/x") "end\n", "(id)" },
+		/* an initrd that is not the release's under /boot */
+		{ HEAD("1", "0") TAIL("/etc/shadow", "1") "end\n", "(initrd)" },
+		{ HEAD("1", "0") TAIL("/boot/initrd.img-y", "1") "end\n", "(initrd)" },
 		/* a backup that is not the derived name */
-		"mhvtl-fc-prepare-txn 1\nid 1\nphase installing\nrecovering 0\n"
-		"initrd /boot/initrd.img-x\ninitrd-backup /boot/initrd.img-x.mhvtl-bak.1\n"
-		"file /etc/initramfs-tools/modules\nexisted 1\nmode 0644\nowner 0 0\n"
-		"selinux -\nbackup /etc/shadow\nstaged /etc/initramfs-tools/modules.mhvtl-new.1\n"
-		"new fnv1a64:0000000000000000\ninstalled 1\nend\n",
+		{ HEAD("1", "0") TAIL("/boot/initrd.img-x", "1")
+		  FILE_("/etc/initramfs-tools/modules",
+			"/etc/initramfs-tools/modules.mhvtl-new.1", "/etc/shadow", "1") "end\n", "(backup)" },
 	};
+#undef HEAD
+#undef TAIL
+#undef FILE_
 	char	*out;
 	size_t	 i;
 
@@ -5380,10 +5382,11 @@ void test_prep_manifest_invalid(void)
 		put_file("etc/fstab", "/dev/sda1 / ext4\n");
 		put_file("etc/shadow", "root:x\n");
 		put_file("boot/initrd.img-x", "x\n");
-		put_file("boot/initrd.img-x.bak", "y\n");
-		put_file(MANIFEST, bad[i]);
+		put_file("boot/initrd.img-x.mhvtl-bak.1", "y\n");
+		put_file(MANIFEST, bad[i][0]);
 		TEST_CHECK(recover_run(&out) == 1);
-		TEST_CHECK_(strstr(err, "fc-prepare.txn is not a") != NULL, "%s", err);
+		TEST_CHECK_(strstr(err, "fc-prepare.txn is not a record fc-prepare --apply writes ") &&
+			    strstr(err, bad[i][1]), "%s", err);
 		free(out);
 		TEST_CHECK(apply_run(&out) == 2);
 		free(out);
@@ -5522,13 +5525,35 @@ void test_prep_apply_initrd_rollback(void)
 	TEST_CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0600);
 	apply_teardown();
 
-	/* Neither works: exit 6 */
+	/* Neither works: exit 6, and no half-written copy left */
 	apply_fixture(OS_DEBIAN);
 	put_file("initrd.rc", "1\n");
 	strcpy(fab_prep_fail_at, "restore:initrd");
 	TEST_CHECK(apply_run(&out) == 6);
 	TEST_CHECK_(strstr(out, "rollback incomplete; by hand:\n") != NULL, "%s", out);
 	free(out);
+	apply_teardown();
+	apply_fixture(OS_DEBIAN);
+	put_file("initrd.rc", "1\n");
+	strcpy(fab_prep_fail_at, "restore-copy:initrd=ENOSPC");
+	TEST_CHECK(apply_run(&out) == 6);
+	free(out);
+	TEST_CHECK(count_named(".mhvtl-restore.") == 0);
+	apply_teardown();
+
+	/*
+	 * A real tool's rebuild differs from the backup: killed after it, the
+	 * rollback resumes and rebuilds again instead of calling it foreign
+	 */
+	apply_fixture(OS_DEBIAN);
+	TEST_CHECK(killed_at("rebuilt", 0));
+	put_file("initrd.stamp", "again");
+	TEST_CHECK(killed_at("recovering:4", 1));
+	TEST_CHECK(holds(INITRD, "old initrd again\n"));
+	TEST_CHECK_(recover_run(&out) == 0, "%s", out);
+	free(out);
+	TEST_CHECK(holds(INITRD, "old initrd again\n") && holds(MODULES, OLD_MODULES) &&
+		   holds(QLA_CONF, NULL) && tool_runs() == 3);
 	apply_teardown();
 }
 

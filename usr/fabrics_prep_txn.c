@@ -759,10 +759,11 @@ static void print_undo(FILE *out, const struct txn *t)
 static int restore(const char *backup, const char *path,
 		   const struct txn_file *f, const char *id, const char *step)
 {
-	char tmp[PATHLEN];
+	char tmp[PATHLEN], hook[32];
 
+	snprintf(hook, sizeof(hook), "restore-copy:%s", step);
 	if (prep_mkpath(tmp, "%s.mhvtl-restore.%s", path, id) ||
-	    put_sync(tmp, NULL, 0, backup, f, 0, 0, NULL))
+	    put_sync(tmp, NULL, 0, backup, f, 0, 0, hook))
 		return -1;
 	if (fail_at("restore:%s", step) || rename(tmp, path)) {
 		int e = errno;
