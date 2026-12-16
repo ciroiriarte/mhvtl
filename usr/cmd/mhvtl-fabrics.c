@@ -8,7 +8,8 @@
  * remove  remove every target this tool created
  * status  JSON status on stdout, for scripts and mhvtl-control
  * adopt   take over the existing target of an FC port
- * fc-prepare  print how to make FC ports target ports (changes nothing)
+ * fc-prepare  print how to make FC ports target ports (changes nothing);
+ *             --apply writes those files, --recover undoes a crashed --apply
  *
  * The backstores belong to mhvtl_tcmu_handler; this tool only links LUNs to
  * them. See mhvtl-fabrics(1) and fabrics.conf(5).
@@ -35,7 +36,7 @@ static void usage(const char *prog)
 		"Usage: %s [-c fabrics.conf] [-d device.conf] [-w seconds] [-f]\n"
 		"          [--fence-timeout seconds] [--force-clear wwpn acl]\n"
 		"          check|apply|remove|status|adopt wwpn|\n"
-		"          fc-prepare [--port wwpn]...\n"
+		"          fc-prepare [--apply] [--port wwpn]...|fc-prepare --recover\n"
 		"  -c FILE  fabric configuration (default " MHVTL_CONFIG_PATH "/fabrics.conf)\n"
 		"  -d FILE  device configuration (default " MHVTL_CONFIG_PATH "/device.conf)\n"
 		"  -w SECS  apply: wait this long for the TCMU backstores\n"
@@ -50,7 +51,10 @@ static void usage(const char *prog)
 		"           ACL (\"-\" for the port's TPG) and reconcile it again\n"
 		"  --port WWPN\n"
 		"           fc-prepare: this port instead of the FC record's,\n"
-		"           repeatable\n",
+		"           repeatable\n"
+		"  --apply  fc-prepare: write the files and rebuild the initrd\n"
+		"  --recover\n"
+		"           fc-prepare: roll back an interrupted --apply\n",
 		prog);
 }
 
@@ -274,11 +278,12 @@ static int lock_state(void)
 
 /*
  * fc-prepare: the ports of the FC record, or those given with --port. Only
- * fabrics.conf is read; with --port it may be missing. 0, 1 error, 2
- * refused (incomplete discovery).
+ * fabrics.conf is read; with --port it may be missing. Print mode: 0, 1
+ * error, 2 refused (incomplete discovery). apply: the codes of
+ * fab_fc_prepare_apply().
  */
 static int fc_prepare(const char *conf_path, struct fab_conf *conf,
-		      const char (*ports)[FAB_WWN_MAX], int n_ports)
+		      const char (*ports)[FAB_WWN_MAX], int n_ports, int apply)
 {
 	char	(*listed)[FAB_WWN_MAX];
 	char	 err[512] = "";
@@ -311,12 +316,19 @@ static int fc_prepare(const char *conf_path, struct fab_conf *conf,
 	memcpy(listed, conf->fc_ports, conf->n_fc_ports * sizeof(*listed));
 	memcpy(listed + conf->n_fc_ports, ports, n_ports * sizeof(*ports));
 	n_listed = conf->n_fc_ports + n_ports;
-	ret = fab_fc_prepare(stdout, n_ports ? ports :
-			     (const char (*)[FAB_WWN_MAX])conf->fc_ports,
-			     n_ports ? n_ports : conf->n_fc_ports,
-			     (const char (*)[FAB_WWN_MAX])listed, n_listed,
-			     err, sizeof(err));
+	ret = (apply ? fab_fc_prepare_apply : fab_fc_prepare)(stdout,
+			n_ports ? ports : (const char (*)[FAB_WWN_MAX])conf->fc_ports,
+			n_ports ? n_ports : conf->n_fc_ports,
+			(const char (*)[FAB_WWN_MAX])listed, n_listed,
+			err, sizeof(err));
 	free(listed);
+	if (apply) {
+		if (ret)
+			fprintf(stderr, "fc-prepare --apply %s: %s\n",
+				ret == 2 ? "refused" : ret == 5 ? "rolled back" :
+				ret == 6 ? "rollback incomplete" : "failed", err);
+		return ret;
+	}
 	if (ret == 2)
 		fprintf(stderr, "fc-prepare refused: %s\n", err);
 	else if (ret)
@@ -332,11 +344,14 @@ int main(int argc, char *argv[])
 	const char	*cmd, *env;
 	struct fab_conf	*conf;
 	int		 opt, n, ret = 0, lock = -1, nargs = 1, n_ports = 0;
+	int		 apply = 0, recover = 0;
 	char		 ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
 	static const struct option longopts[] = {
 		{ "fence-timeout", required_argument, NULL, 'T' },
 		{ "force-clear", required_argument, NULL, 'C' },
 		{ "port", required_argument, NULL, 'P' },
+		{ "apply", no_argument, NULL, 'A' },
+		{ "recover", no_argument, NULL, 'R' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -377,6 +392,12 @@ int main(int argc, char *argv[])
 			}
 			n_ports++;
 			break;
+		case 'A':
+			apply = 1;
+			break;
+		case 'R':
+			recover = 1;
+			break;
 		case 'c':
 			snprintf(conf_path, sizeof(conf_path), "%s", optarg);
 			break;
@@ -409,7 +430,8 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 	cmd = argv[optind];
-	if (n_ports && strcmp(cmd, "fc-prepare")) {
+	if (((n_ports || apply || recover) && strcmp(cmd, "fc-prepare")) ||
+	    (recover && (apply || n_ports))) {
 		usage(argv[0]);
 		return 1;
 	}
@@ -443,6 +465,15 @@ int main(int argc, char *argv[])
 		env = getenv("MHVTL_PREP_ROOT");
 		if (env)
 			snprintf(fab_prep_root, sizeof(fab_prep_root), "%s", env);
+		env = getenv("MHVTL_PREP_INITRD_CMD");
+		if (env)
+			snprintf(fab_prep_initrd_cmd, sizeof(fab_prep_initrd_cmd), "%s", env);
+		env = getenv("MHVTL_PREP_KILL_AT");
+		if (env)
+			snprintf(fab_prep_kill_at, sizeof(fab_prep_kill_at), "%s", env);
+		env = getenv("MHVTL_PREP_FAIL_AT");
+		if (env)
+			snprintf(fab_prep_fail_at, sizeof(fab_prep_fail_at), "%s", env);
 	}
 
 	conf = calloc(1, sizeof(*conf));
@@ -496,9 +527,15 @@ int main(int argc, char *argv[])
 			fprintf(stderr, "adopt failed: %s\n", err);
 			ret = 1;
 		}
+	} else if (!strcmp(cmd, "fc-prepare") && recover) {
+		ret = fab_fc_prepare_recover(stdout, err, sizeof(err));
+		if (ret)
+			fprintf(stderr, "fc-prepare --recover %s%s%s\n",
+				ret == 6 ? "incomplete" : "failed", err[0] ? ": " : "",
+				err);
 	} else if (!strcmp(cmd, "fc-prepare")) {
 		ret = fc_prepare(conf_path, conf,
-				 (const char (*)[FAB_WWN_MAX])ports, n_ports);
+				 (const char (*)[FAB_WWN_MAX])ports, n_ports, apply);
 	} else if (!strcmp(cmd, "status")) {
 		if (load(conf_path, dev_path, conf, 1))
 			ret = 1;

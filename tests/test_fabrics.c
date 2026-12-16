@@ -6,10 +6,12 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "acutest.h"
@@ -4675,6 +4677,734 @@ void test_prep_holders(void)
 	prep_teardown();
 }
 
+/* ---- fc-prepare --apply and --recover ---- */
+
+#define INITRD		"boot/initrd.img-" REL
+#define OLD_INITRD	"old initrd\n"
+#define OLD_MODULES	"# List of modules\nlpfc_x"
+#define MANIFEST	"var/lib/mhvtl/fc-prepare.txn"
+#define QLA_CONF	"etc/modprobe.d/qla2xxx-target.conf"
+#define RULES		"etc/udev/rules.d/70-mhvtl-efct.rules"
+#define MODULES		"etc/initramfs-tools/modules"
+#define NEW_QLA_CONF	"options qla2xxx qlini_mode=disabled\noptions qla2xxx ql2xtgt_tape_enable=1\n"
+#define NEW_RULES	"ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:09:00.0\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"\n"
+
+static const char PORTS_BE[][FAB_WWN_MAX] = { FC_B, FC_E };
+
+/* root/rel, malloc'd, or NULL when it can't be read */
+static char *slurp_rel(const char *rel)
+{
+	char	 p[1024], *buf;
+	FILE	*fp;
+	long	 n;
+
+	snprintf(p, sizeof(p), "%s/%s", root, rel);
+	fp = fopen(p, "r");
+	if (!fp)
+		return NULL;
+	fseek(fp, 0, SEEK_END);
+	n = ftell(fp);
+	rewind(fp);
+	buf = calloc(1, n + 1);
+	if (buf && fread(buf, 1, n, fp) != (size_t)n) {
+		free(buf);
+		buf = NULL;
+	}
+	fclose(fp);
+	return buf;
+}
+
+/* Whether root/rel holds exactly want (NULL: doesn't exist) */
+static int holds(const char *rel, const char *want)
+{
+	char	*got = slurp_rel(rel);
+	int	 ok = want ? got && !strcmp(got, want) : !got;
+
+	if (!ok)
+		TEST_MSG("%s: got [%s], want [%s]", rel, got ? got : "(absent)",
+			 want ? want : "(absent)");
+	free(got);
+	return ok;
+}
+
+/* Files under root whose name contains s */
+static int count_named(const char *s)
+{
+	char	 cmd[1024];
+	FILE	*fp;
+	int	 n = -1;
+
+	snprintf(cmd, sizeof(cmd), "find %s -name '*%s*' 2>/dev/null | wc -l",
+		 root, s);
+	fp = popen(cmd, "r");
+	TEST_ASSERT(fp != NULL);
+	if (fscanf(fp, "%d", &n) != 1)
+		n = -1;
+	pclose(fp);
+	return n;
+}
+
+/*
+ * qla2xxx port FC_B (host7, initiator mode) and LPe31000 function FC_E
+ * (host9, lpfc) on os; /etc/initramfs-tools/modules without its last
+ * newline; an initrd; a stand-in initrd tool that logs its arguments and
+ * writes "new initrd", or with initrd.rc set writes "torn" and fails
+ */
+static void apply_fixture(const char *os)
+{
+	char	 p[300];
+	FILE	*fp;
+
+	prep_qla("enabled\n", NULL, os);
+	fake_fc_host("host9", FC_E, "lpfc");
+	prep_pci_id("host9", "0x10df\n", "0xe300\n");
+	put_file(MODULES, OLD_MODULES);
+	put_file(INITRD, OLD_INITRD);
+	put_file("boot/initramfs-" REL ".img", OLD_INITRD);
+	put_file("etc/modprobe.d/.keep", "");
+	put_file("etc/udev/rules.d/.keep", "");
+	put_file("etc/dracut.conf.d/.keep", "");
+	put_file("var/lib/.keep", "");
+	snprintf(p, sizeof(p), "%s/initrd-tool", root);
+	fp = fopen(p, "w");
+	TEST_ASSERT(fp != NULL);
+	fprintf(fp,
+		"#!/bin/sh\n"
+		"d=%s\n"
+		"echo \"$*\" >> $d/initrd.log\n"
+		"case \"$1\" in -u) f=$d/boot/initrd.img-$3;; *) f=$2;; esac\n"
+		"rc=$(cat $d/initrd.rc 2>/dev/null || echo 0)\n"
+		"if [ \"$rc\" != 0 ]; then echo torn > \"$f\"; exit $rc; fi\n"
+		"echo 'new initrd' > \"$f\"\n", root);
+	fclose(fp);
+	chmod(p, 0755);
+	snprintf(fab_prep_initrd_cmd, sizeof(fab_prep_initrd_cmd), "%s", p);
+	strcpy(fab_prep_txn_id, "T1");
+}
+
+static void apply_teardown(void)
+{
+	fab_prep_initrd_cmd[0] = fab_prep_kill_at[0] = '\0';
+	fab_prep_fail_at[0] = fab_prep_txn_id[0] = '\0';
+	fab_prep_hook = NULL;
+	prep_teardown();
+}
+
+/* Nothing changed: the files and the initrd as apply_fixture() left them */
+static int untouched(void)
+{
+	return holds(QLA_CONF, NULL) && holds(RULES, NULL) &&
+	       holds(MODULES, OLD_MODULES) && holds(INITRD, OLD_INITRD) &&
+	       count_named(".mhvtl-new.") == 0 &&
+	       count_named(".mhvtl-restore.") == 0;
+}
+
+static int installed(void)
+{
+	return holds(QLA_CONF, NEW_QLA_CONF) && holds(RULES, NEW_RULES) &&
+	       holds(MODULES, OLD_MODULES "\nefct\n") &&
+	       holds(INITRD, "new initrd\n") && count_named(".mhvtl-new.") == 0;
+}
+
+static int apply_ports(const char (*ports)[FAB_WWN_MAX], int n,
+		       const char (*listed)[FAB_WWN_MAX], int n_listed,
+		       char **text)
+{
+	size_t	 len = 0;
+	FILE	*fp;
+	int	 rc;
+
+	*text = NULL;
+	fp = open_memstream(text, &len);
+	TEST_ASSERT(fp != NULL);
+	err[0] = '\0';
+	rc = fab_fc_prepare_apply(fp, ports, n, listed, n_listed, err,
+				  sizeof(err));
+	fclose(fp);
+	return rc;
+}
+
+/* --apply of FC_B and FC_E: its exit code, its output in *text */
+static int apply_run(char **text)
+{
+	return apply_ports(PORTS_BE, 2, PORTS_BE, 2, text);
+}
+
+static int recover_run(char **text)
+{
+	size_t	 len = 0;
+	FILE	*fp;
+	int	 rc;
+
+	*text = NULL;
+	fp = open_memstream(text, &len);
+	TEST_ASSERT(fp != NULL);
+	err[0] = '\0';
+	rc = fab_fc_prepare_recover(fp, err, sizeof(err));
+	fclose(fp);
+	return rc;
+}
+
+/*
+ * --apply (or --recover) in a child with MHVTL_PREP_KILL_AT=at: whether
+ * it died of SIGKILL, as a crash or power loss would stop it
+ */
+static int killed_at(const char *at, int recover)
+{
+	pid_t	pid;
+	int	st;
+
+	fflush(NULL);
+	pid = fork();
+	TEST_ASSERT(pid >= 0);
+	if (!pid) {
+		FILE *fp = fopen("/dev/null", "w");
+
+		snprintf(fab_prep_kill_at, sizeof(fab_prep_kill_at), "%s", at);
+		_exit(recover ? fab_fc_prepare_recover(fp, err, sizeof(err)) :
+		      fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, err,
+					   sizeof(err)));
+	}
+	TEST_ASSERT(waitpid(pid, &st, 0) == pid);
+	TEST_CHECK_(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL,
+		    "%s: not killed (status 0x%x)", at, st);
+	return WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL;
+}
+
+/* A clean host: every step installed, the initrd rebuilt; then undone */
+void test_prep_apply(void)
+{
+	char	*out, *undo, *line, *save = NULL, *m;
+
+	apply_fixture(OS_DEBIAN);
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK(installed());
+	TEST_CHECK(holds("initrd.log", "-u -k " REL "\n"));
+	m = slurp_rel(MANIFEST);
+	TEST_CHECK_(m && strstr(m, "phase done\noutcome installed\n") &&
+		    strstr(m, "file /etc/modprobe.d/qla2xxx-target.conf\nexisted 0\nmode 0644\n") &&
+		    strstr(m, "file /etc/initramfs-tools/modules\nexisted 1\n") &&
+		    strstr(m, "backup /etc/initramfs-tools/modules.mhvtl-bak.T1\n") &&
+		    strstr(m, "initrd-backup /boot/initrd.img-" REL ".mhvtl-bak.T1\n"),
+		    "%s", m ? m : "");
+	free(m);
+	TEST_CHECK(holds(MODULES ".mhvtl-bak.T1", OLD_MODULES));
+	TEST_CHECK(holds(INITRD ".mhvtl-bak.T1", OLD_INITRD));
+	/* Done: nothing to recover; print mode doesn't warn */
+	free(out);
+	TEST_CHECK(recover_run(&out) == 0);
+	TEST_CHECK_(strstr(out, "nothing to recover") != NULL, "%s", out);
+	free(out);
+	TEST_CHECK(prep_run(PORTS_BE, 2, &out) == 0);
+	TEST_CHECK_(!strstr(out, "warning:"), "%s", out);
+	free(out);
+
+	/*
+	 * Again before the reboot: the files are set, the module still runs
+	 * in initiator mode, so only the rebuild. The first record stays as
+	 * fc-prepare.txn.T1.
+	 */
+	strcpy(fab_prep_txn_id, "T2");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  running ") && !strstr(out, "  new ") &&
+		    !strstr(out, "  changed "), "%s", out);
+	free(out);
+	TEST_CHECK(installed());
+	m = slurp_rel(MANIFEST ".T1");
+	TEST_CHECK(m && strstr(m, "id T1\n"));
+	free(m);
+	apply_teardown();
+
+	/* The printed undo steps give back the same bytes */
+	apply_fixture(OS_DEBIAN);
+	TEST_ASSERT(apply_run(&out) == 0);
+	undo = strstr(out, "to undo:\n");
+	TEST_ASSERT_(undo != NULL, "%s", out);
+	for (line = strtok_r(undo + 9, "\n", &save); line;
+	     line = strtok_r(NULL, "\n", &save))
+		TEST_CHECK_(system(line) == 0, "%s", line);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+}
+
+/* Exact output for a clean host, per driver and initrd tool */
+void test_prep_apply_golden(void)
+{
+	char *out, want[8192];
+
+	apply_fixture(OS_DEBIAN);
+	TEST_CHECK_(apply_ports(PORTS_B, 1, PORTS_B, 1, &out) == 0, "%s", err);
+	snprintf(want, sizeof(want),
+		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
+		"qla2xxx (tcm_qla2xxx):\n"
+		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=enabled, not a target\n"
+		"  module options:\n"
+		"    echo 'options qla2xxx qlini_mode=disabled' > /etc/modprobe.d/qla2xxx-target.conf\n"
+		"    echo 'options qla2xxx ql2xtgt_tape_enable=1' >> /etc/modprobe.d/qla2xxx-target.conf\n"
+		"  qla2xxx loads from the initrd: rebuild it and reboot:\n"
+		"    update-initramfs -u\n"
+		"  tcm_qla2xxx is not loaded; mhvtl-fabrics.service loads it, or now:\n"
+		"    modprobe tcm_qla2xxx\n"
+		"fc-prepare --apply, transaction T1:\n"
+		"  new %s/etc/modprobe.d/qla2xxx-target.conf\n"
+		"  running %s/initrd-tool -u -k " REL "\n"
+		"installed; reboot, or run the commands above that change the running system.\n"
+		"record: %s/var/lib/mhvtl/fc-prepare.txn; to undo:\n"
+		"    rm -f %s/etc/modprobe.d/qla2xxx-target.conf\n"
+		"    cp -p %s/boot/initrd.img-" REL ".mhvtl-bak.T1 %s/boot/initrd.img-" REL "\n",
+		root, root, root, root, root, root);
+	TEST_CHECK_(!strcmp(out, want), "got:\n%s\nwant:\n%s", out, want);
+	free(out);
+	apply_teardown();
+
+	apply_fixture(OS_ROCKY);
+	TEST_CHECK_(apply_ports(PORTS_E, 1, PORTS_E, 1, &out) == 0, "%s", err);
+	snprintf(want, sizeof(want),
+		"kernel " REL ", Rocky Linux 9.5 (Blue Onyx): initrd by dracut\n"
+		"efct (experimental):\n"
+		"  " FC_E " host9 0000:09:00.0 10df:e300 lpfc: not a target, move it to efct\n"
+		"  a udev rule sets driver_override at every boot and loads efct:\n"
+		EFCT_RULE_E
+		"  lpfc is in the initrd, so the rule and efct must be too; then rebuild it:\n"
+		"    echo 'add_drivers+=\" efct \"' > /etc/dracut.conf.d/mhvtl-efct.conf\n"
+		"    dracut -f\n"
+		EFCT_MOVE_E
+		"fc-prepare --apply, transaction T1:\n"
+		"  new %s/etc/udev/rules.d/70-mhvtl-efct.rules\n"
+		"  new %s/etc/dracut.conf.d/mhvtl-efct.conf\n"
+		"  running %s/initrd-tool -f %s/boot/initramfs-" REL ".img " REL "\n"
+		"installed; reboot, or run the commands above that change the running system.\n"
+		"record: %s/var/lib/mhvtl/fc-prepare.txn; to undo:\n"
+		"    rm -f %s/etc/udev/rules.d/70-mhvtl-efct.rules\n"
+		"    rm -f %s/etc/dracut.conf.d/mhvtl-efct.conf\n"
+		"    cp -p %s/boot/initramfs-" REL ".img.mhvtl-bak.T1 %s/boot/initramfs-" REL ".img\n",
+		root, root, root, root, root, root, root, root, root);
+	TEST_CHECK_(!strcmp(out, want), "got:\n%s\nwant:\n%s", out, want);
+	TEST_CHECK(holds("etc/dracut.conf.d/mhvtl-efct.conf", "add_drivers+=\" efct \"\n"));
+	free(out);
+	apply_teardown();
+}
+
+/* Refused (exit 2) with nothing written: no manifest, no backup */
+static void expect_refused(const char *why)
+{
+	char *out;
+
+	TEST_CHECK_(apply_run(&out) == 2, "%s", err);
+	TEST_CHECK_(strstr(err, why) != NULL, "err: %s", err);
+	TEST_CHECK_(!*out, "%s", out);
+	free(out);
+	TEST_CHECK(untouched());
+	TEST_CHECK(holds(MANIFEST, NULL));
+	TEST_CHECK(count_named(".mhvtl-bak.") == 0);
+}
+
+#define LUN7	"sys/devices/pci0000:00/0000:07:00.0/host7/rport-7:0-0/target7:0:0/7:0:0:0"
+
+/* What sits behind the HBA, or can't be read: refused */
+void test_prep_apply_refused_in_use(void)
+{
+	char p[1024], *out;
+
+	apply_fixture(OS_DEBIAN);
+	put_file(LUN7 "/block/sdb/size", "0\n");
+	expect_refused(FC_B ": in use behind host7: disk sdb");
+	apply_teardown();
+
+	/* A dm map on the disk (a multipath map, a dm-crypt mapping) */
+	apply_fixture(OS_DEBIAN);
+	put_file(LUN7 "/block/sdb/holders/dm-0/dm/name", "mpatha\n");
+	put_file(LUN7 "/block/sdb/holders/dm-0/dm/uuid", "mpath-3600140512345\n");
+	expect_refused("disk sdb; multipath map mpatha (dm-0) on sdb");
+	apply_teardown();
+
+	/* An LVM PV on a partition */
+	apply_fixture(OS_DEBIAN);
+	put_file(LUN7 "/block/sdb/sdb1/partition", "1\n");
+	put_file(LUN7 "/block/sdb/sdb1/holders/dm-1/dm/name", "vg0-backup\n");
+	put_file(LUN7 "/block/sdb/sdb1/holders/dm-1/dm/uuid", "LVM-abc\n");
+	expect_refused("sdb1 is an LVM PV: volume vg0-backup (dm-1)");
+	apply_teardown();
+
+	/* A mounted file system */
+	apply_fixture(OS_DEBIAN);
+	put_file(LUN7 "/block/sdb/sdb1/partition", "1\n");
+	put_file("proc/self/mounts", "/dev/sdb1 /srv/backup xfs rw 0 0\n");
+	expect_refused("sdb1 mounted on /srv/backup");
+	apply_teardown();
+
+	/* A remote port that can't be listed: what's behind it is unknown */
+	if (geteuid() != 0) {
+		apply_fixture(OS_DEBIAN);
+		put_file(LUN7 "/block/.keep", "");
+		snprintf(p, sizeof(p), "%s/sys/devices/pci0000:00/0000:07:00.0/host7/rport-7:0-0",
+			 root);
+		TEST_ASSERT(chmod(p, 0) == 0);
+		expect_refused("rport-7:0-0: Permission denied, so what uses it is unknown");
+		chmod(p, 0755);
+		apply_teardown();
+	}
+
+	/* A tape behind the host (no block/) is not in use: installed */
+	apply_fixture(OS_DEBIAN);
+	put_file(LUN7 "/scsi_tape/st0/dev", "9:0\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(installed());
+	apply_teardown();
+}
+
+/* Ports a change would reach beyond the listed ones, other refusals */
+void test_prep_apply_refused(void)
+{
+	static const char listed[][FAB_WWN_MAX] = { FC_B, FC_C };
+	char *out;
+
+	/*
+	 * An unlisted qla2xxx sibling: dual keeps it initiator only with a
+	 * per-host qlini_mode for the port to change
+	 */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	expect_refused("qlini_mode would change for " FC_C " (host8) too");
+	apply_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/class/scsi_host/host7/qlini_mode",
+		 "Supported options: enabled | disabled | dual | exclusive\n"
+		 "Current selection: enabled\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
+	free(out);
+	apply_teardown();
+
+	/*
+	 * A listed sibling left out by --port becomes a target too: what's
+	 * behind it counts
+	 */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/devices/pci0000:00/0000:08:00.0/host8/target8:0:0/8:0:0:0/block/sdc/size", "0\n");
+	TEST_CHECK(apply_ports(PORTS_B, 1, listed, 2, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8) would become a target too, and disk sdc sits behind it") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(untouched() && holds(MANIFEST, NULL));
+	apply_teardown();
+
+	/* An FC port no target driver takes */
+	apply_fixture(OS_DEBIAN);
+	prep_pci_id("host9", "0x10df\n", "0xe200\n");
+	expect_refused(FC_E ": no FC target driver takes it (driver lpfc, PCI ID 10df:e200)");
+	apply_teardown();
+
+	/* No efct for the kernel: driver_override would leave it driverless */
+	apply_fixture(OS_DEBIAN);
+	put_file(MODDEP, "kernel/drivers/scsi/qla2xxx/tcm_qla2xxx.ko:\n");
+	expect_refused("efct is not built for kernel " REL);
+	apply_teardown();
+
+	/* Which initrd tool: unknown */
+	apply_fixture(NULL);
+	expect_refused("unknown distribution: which initrd tool");
+	apply_teardown();
+
+	/* No initrd for the kernel */
+	apply_fixture(OS_DEBIAN);
+	del_file(INITRD);
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "no initrd for kernel " REL) != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(holds(MANIFEST, NULL) && holds(QLA_CONF, NULL));
+	apply_teardown();
+
+	/* A test root never runs the real initrd tool: error, nothing written */
+	apply_fixture(OS_DEBIAN);
+	fab_prep_initrd_cmd[0] = '\0';
+	TEST_CHECK(apply_run(&out) == 1);
+	TEST_CHECK_(strstr(err, "not running the real one") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(untouched() && holds(MANIFEST, NULL));
+	apply_teardown();
+}
+
+/* A manifest others could have written is not trusted */
+void test_prep_manifest_trust(void)
+{
+	char p[1024], *out;
+
+	apply_fixture(OS_DEBIAN);
+	TEST_ASSERT(killed_at("after-install:1", 0));
+	snprintf(p, sizeof(p), "%s/" MANIFEST, root);
+	TEST_ASSERT(chmod(p, 0666) == 0);
+	TEST_CHECK(recover_run(&out) == 1);
+	TEST_CHECK_(strstr(err, "fc-prepare.txn is not a regular file owned by root and writable only by it") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(apply_run(&out) == 2);
+	free(out);
+	TEST_CHECK(holds(QLA_CONF, NEW_QLA_CONF));
+	TEST_ASSERT(chmod(p, 0644) == 0);
+	/* A directory others can write to: not either */
+	snprintf(p, sizeof(p), "%s/var/lib/mhvtl", root);
+	TEST_ASSERT(chmod(p, 0777) == 0);
+	TEST_CHECK(recover_run(&out) == 1);
+	TEST_CHECK_(strstr(err, "is not a directory owned by root") != NULL, "%s", err);
+	free(out);
+	TEST_ASSERT(chmod(p, 0755) == 0);
+	TEST_CHECK(recover_run(&out) == 0);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+}
+
+/*
+ * A file fc-prepare created was changed by someone else before the
+ * rollback: kept, and the rollback incomplete (exit 6)
+ */
+void test_prep_recover_foreign_edit(void)
+{
+	char *out;
+
+	apply_fixture(OS_DEBIAN);
+	TEST_ASSERT(killed_at("after-install:2", 0));
+	put_file(QLA_CONF, "options qla2xxx qlini_mode=exclusive\n");
+	TEST_CHECK(recover_run(&out) == 6);
+	TEST_CHECK_(strstr(out, "/etc/modprobe.d/qla2xxx-target.conf changed since fc-prepare wrote it; left in place\n") &&
+		    strstr(out, "rollback incomplete; by hand:\n"), "%s", out);
+	free(out);
+	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=exclusive\n"));
+	TEST_CHECK(holds(RULES, NULL) && holds(MODULES, OLD_MODULES) &&
+		   holds(INITRD, OLD_INITRD));
+	/* Still unfinished: --apply refuses */
+	TEST_CHECK(apply_run(&out) == 2);
+	free(out);
+	apply_teardown();
+}
+
+/* A disk appears behind host7 after the backups */
+static void add_disk_hook(const char *at)
+{
+	if (!strcmp(at, "backed-up"))
+		put_file(LUN7 "/block/sdb/size", "0\n");
+}
+
+static void edit_modules_hook(const char *at)
+{
+	if (!strcmp(at, "backed-up"))
+		put_file(MODULES, OLD_MODULES "\nlocal\n");
+}
+
+/* Topology or files changed between planning and installing: aborted */
+void test_prep_apply_revalidate(void)
+{
+	char *out;
+
+	apply_fixture(OS_DEBIAN);
+	fab_prep_hook = add_disk_hook;
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "in use behind host7: disk sdb") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(untouched());
+	TEST_CHECK(holds(MANIFEST, NULL) && count_named(".mhvtl-bak.") == 0);
+	apply_teardown();
+
+	/* The file to append to was edited meanwhile */
+	apply_fixture(OS_DEBIAN);
+	fab_prep_hook = edit_modules_hook;
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "changed while fc-prepare ran") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(holds(MODULES, OLD_MODULES "\nlocal\n") && holds(QLA_CONF, NULL) &&
+		   holds(INITRD, OLD_INITRD));
+	TEST_CHECK(holds(MANIFEST, NULL) && count_named(".mhvtl-") == 0);
+	apply_teardown();
+}
+
+/* A failed rename, a failed rebuild, a failed restore: rolled back */
+void test_prep_apply_rollback(void)
+{
+	char *out, *m;
+
+	/* Rename of the second file fails: the first (new) one is removed */
+	apply_fixture(OS_DEBIAN);
+	strcpy(fab_prep_fail_at, "rename:2");
+	TEST_CHECK(apply_run(&out) == 5);
+	TEST_CHECK_(strstr(out, "rolling back: cannot rename ") &&
+		    strstr(out, "  removed ") && strstr(out, "/etc/modprobe.d/qla2xxx-target.conf\n"),
+		    "%s", out);
+	free(out);
+	TEST_CHECK(untouched());
+	m = slurp_rel(MANIFEST);
+	TEST_CHECK_(m && strstr(m, "phase done\noutcome rolled-back\n"), "%s", m ? m : "");
+	free(m);
+	/* Rolled back is finished: the next --apply runs */
+	fab_prep_fail_at[0] = '\0';
+	strcpy(fab_prep_txn_id, "T2");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(installed());
+	apply_teardown();
+
+	/* The initrd tool fails after writing half an image */
+	apply_fixture(OS_DEBIAN);
+	put_file("initrd.rc", "1\n");
+	TEST_CHECK(apply_run(&out) == 5);
+	TEST_CHECK_(strstr(out, "update-initramfs failed (exit 1)") &&
+		    strstr(out, "/boot/initrd.img-" REL " from "), "%s", out);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+
+	/*
+	 * The rollback can't restore a file: exit 6, the manual steps, and
+	 * the manifest still pending; --recover finishes it later
+	 */
+	apply_fixture(OS_DEBIAN);
+	put_file("initrd.rc", "1\n");
+	strcpy(fab_prep_fail_at, "restore:3");
+	TEST_CHECK(apply_run(&out) == 6);
+	TEST_CHECK_(strstr(out, "rollback incomplete; by hand:\n") &&
+		    strstr(out, "/etc/initramfs-tools/modules.mhvtl-bak.T1 ") &&
+		    strstr(out, "    rm -f ") && strstr(out, "/fc-prepare.txn\n"), "%s", out);
+	free(out);
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "--recover") != NULL, "%s", err);
+	free(out);
+	fab_prep_fail_at[0] = '\0';
+	TEST_CHECK(recover_run(&out) == 0);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+}
+
+/*
+ * Killed at each boundary: the next --apply refuses, print mode warns,
+ * --recover gives back the original files and initrd (planned and
+ * backed-up: and no manifest), and a second --recover does nothing
+ */
+void test_prep_apply_killed(void)
+{
+	static const char *const at[] = {
+		"planned", "backup:1", "backup:2", "backed-up",
+		"before-install:1", "after-install:1", "before-install:2",
+		"after-install:2", "before-install:3", "after-install:3",
+		"before-rebuild", "after-rebuild", "rebuilt",
+		"torn:backed-up", "torn:installing", "torn:installed",
+		"torn:rebuilt", "torn:done",
+	};
+	char	*out, *m1, *m2;
+	size_t	 i;
+	int	 planned, early;
+
+	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		TEST_CASE(at[i]);
+		apply_fixture(OS_DEBIAN);
+		if (!killed_at(at[i], 0)) {
+			apply_teardown();
+			continue;
+		}
+		TEST_CHECK(apply_run(&out) == 2);
+		TEST_CHECK_(strstr(err, "fc-prepare.txn: an fc-prepare --apply stopped in phase ") &&
+			    strstr(err, "run mhvtl-fabrics fc-prepare --recover first"),
+			    "%s", err);
+		free(out);
+		TEST_CHECK(prep_run(PORTS_BE, 2, &out) == 0);
+		TEST_CHECK_(!strncmp(out, "warning: ", 9) && strstr(out, "--recover\n"),
+			    "%s", out);
+		free(out);
+		/* A torn write leaves the previous manifest whole */
+		if (!strncmp(at[i], "torn:", 5))
+			TEST_CHECK(count_named("fc-prepare.txn.tmp") == 1);
+
+		TEST_CHECK_(recover_run(&out) == 0, "%s", err);
+		TEST_MSG("%s", out);
+		free(out);
+		TEST_CHECK(untouched());
+		/* The manifest says planned: backups dropped with it */
+		planned = !strcmp(at[i], "planned") || !strncmp(at[i], "backup:", 7) ||
+			  !strcmp(at[i], "torn:backed-up");
+		/* backed-up (torn:installing leaves that): backups kept */
+		early = planned || !strcmp(at[i], "backed-up") ||
+			!strcmp(at[i], "torn:installing");
+		if (planned)
+			TEST_CHECK(count_named(".mhvtl-bak.") == 0);
+		else if (early)
+			TEST_CHECK(count_named(".mhvtl-bak.") == 2);
+		if (early) {
+			TEST_CHECK(holds(MANIFEST, NULL));
+		} else {
+			m1 = slurp_rel(MANIFEST);
+			TEST_CHECK_(m1 && strstr(m1, "phase done\noutcome rolled-back\n"), "%s", m1 ? m1 : "");
+			free(m1);
+		}
+
+		m1 = slurp_rel(MANIFEST);
+		TEST_CHECK(recover_run(&out) == 0);
+		TEST_CHECK_(!strncmp(out, "nothing to recover", 18), "%s", out);
+		free(out);
+		m2 = slurp_rel(MANIFEST);
+		TEST_CHECK(untouched() && (m1 ? m2 && !strcmp(m1, m2) : !m2));
+		free(m1);
+		free(m2);
+		TEST_CHECK(count_named("fc-prepare.txn.tmp") == 0);
+		apply_teardown();
+	}
+}
+
+/*
+ * Killed during the rollback of a finished install, at each step: a
+ * second --recover ends the same, a third does nothing
+ */
+void test_prep_recover_killed(void)
+{
+	static const char *const at[] = {
+		"recovering:1", "recovering:2", "recovering:3", "recovering:4",
+		"torn:recovering", "torn:done",
+	};
+	char	*out, *m1, *m2;
+	size_t	 i;
+
+	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		TEST_CASE(at[i]);
+		apply_fixture(OS_DEBIAN);
+		if (!killed_at("rebuilt", 0) || !killed_at(at[i], 1)) {
+			apply_teardown();
+			continue;
+		}
+		/* Steps before the one killed are recorded, so they aren't redone */
+		if (!strncmp(at[i], "recovering:", 11)) {
+			char want[32];
+
+			snprintf(want, sizeof(want), "recovering %d\n",
+				 atoi(at[i] + 11) - 1);
+			m1 = slurp_rel(MANIFEST);
+			TEST_CHECK_(m1 && strstr(m1, want), "%s", m1 ? m1 : "");
+			free(m1);
+		}
+		TEST_CHECK(apply_run(&out) == 2);
+		free(out);
+		TEST_CHECK_(recover_run(&out) == 0, "%s", err);
+		free(out);
+		TEST_CHECK(untouched());
+		m1 = slurp_rel(MANIFEST);
+		TEST_CHECK_(m1 && strstr(m1, "phase done\noutcome rolled-back\n"), "%s", m1 ? m1 : "");
+		TEST_CHECK(recover_run(&out) == 0);
+		TEST_CHECK_(!strncmp(out, "nothing to recover", 18), "%s", out);
+		free(out);
+		m2 = slurp_rel(MANIFEST);
+		TEST_CHECK(m1 && m2 && !strcmp(m1, m2) && untouched());
+		free(m1);
+		free(m2);
+		apply_teardown();
+	}
+}
+
 /* ---- status schema 2 (tests/test_fabrics_status_schema.sh) ---- */
 
 static int starts(const char *s, const char *prefix)
@@ -4883,6 +5613,16 @@ TEST_LIST = {
 	{ "prep_efct_firmware", test_prep_efct_firmware },
 	{ "prep_refused", test_prep_refused },
 	{ "prep_holders", test_prep_holders },
+	{ "prep_apply", test_prep_apply },
+	{ "prep_apply_golden", test_prep_apply_golden },
+	{ "prep_apply_refused_in_use", test_prep_apply_refused_in_use },
+	{ "prep_apply_refused", test_prep_apply_refused },
+	{ "prep_apply_revalidate", test_prep_apply_revalidate },
+	{ "prep_apply_rollback", test_prep_apply_rollback },
+	{ "prep_apply_killed", test_prep_apply_killed },
+	{ "prep_recover_killed", test_prep_recover_killed },
+	{ "prep_manifest_trust", test_prep_manifest_trust },
+	{ "prep_recover_foreign_edit", test_prep_recover_foreign_edit },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

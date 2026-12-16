@@ -433,6 +433,43 @@ int fab_fc_prepare(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 		   char *errbuf, size_t errlen);
 
 /*
+ * fc-prepare --apply: what fab_fc_prepare() prints, then write the files
+ * it names and rebuild the initrd, in a transaction recorded in
+ * <fab_prep_root>/var/lib/mhvtl/fc-prepare.txn. Refuses what it can't do
+ * safely: a disk, dm map or mount behind a port, a port that would change
+ * without being listed, an unknown initrd tool. Never touches the running
+ * system otherwise. 0 installed (or nothing to install); 1 error, nothing
+ * written; 2 refused; 5 rolled back; 6 rollback incomplete, the manual
+ * steps printed.
+ */
+int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
+			 const char (*listed)[FAB_WWN_MAX], int n_listed,
+			 char *errbuf, size_t errlen);
+/*
+ * fc-prepare --recover: finish an interrupted --apply by its manifest
+ * phase, idempotently. 0 recovered (or nothing to recover); 1 error;
+ * 2 another fc-prepare runs; 6 incomplete, the manual steps printed.
+ */
+int fab_fc_prepare_recover(FILE *out, char *errbuf, size_t errlen);
+
+/*
+ * Test hooks of fc-prepare --apply, never set by default.
+ * fab_prep_kill_at: the boundary that raises SIGKILL (planned, backup:<n>,
+ * backed-up, before-install:<n>, after-install:<n>, before-rebuild,
+ * after-rebuild, rebuilt, recovering:<n>, torn:<label> between a manifest
+ * write and its rename). fab_prep_fail_at: comma-separated failures to
+ * inject (rename:<n>, restore:<n>, restore:initrd). fab_prep_initrd_cmd:
+ * run instead of update-initramfs or dracut, with the same arguments; with
+ * fab_prep_root set, --apply refuses without it. fab_prep_txn_id: a fixed
+ * transaction id. fab_prep_hook: called at each boundary.
+ */
+extern char fab_prep_kill_at[64];
+extern char fab_prep_fail_at[128];
+extern char fab_prep_initrd_cmd[512];
+extern char fab_prep_txn_id[64];
+extern void (*fab_prep_hook)(const char *point);
+
+/*
  * configfs root, normally /sys/kernel/config/target. Tests point it at a
  * plain directory; cfs_fake then makes writes create files and rmdir remove
  * the attribute files configfs would remove by itself.
