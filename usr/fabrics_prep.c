@@ -1133,12 +1133,25 @@ static int dracut_has_efct(void)
 }
 
 /* Whether the efct rules file has a rule for PCI function pci */
+/* Whether a line of rules, not a comment, matches function pci */
 static int rule_has(const char *rules, const char *pci)
 {
-	char want[96];
+	char		 want[96];
+	const char	*l, *hit;
 
 	snprintf(want, sizeof(want), "KERNEL==\"%s\"", pci);
-	return rules && strstr(rules, want);
+	for (l = rules; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL) {
+		hit = strstr(l, want);
+		if (!hit)
+			return 0;
+		l = hit;
+		while (l > rules && l[-1] != '\n')
+			l--;
+		if (l[strspn(l, " \t")] != '#')
+			return 1;
+		l = hit;
+	}
+	return 0;
 }
 
 static void prepare_efct(struct prep_plan *pl, FILE *out, struct prep_port *pp, int n,

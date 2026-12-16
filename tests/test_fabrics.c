@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -4750,7 +4752,9 @@ static int count_named(const char *s)
  * qla2xxx port FC_B (host7, initiator mode) and LPe31000 function FC_E
  * (host9, lpfc) on os; /etc/initramfs-tools/modules without its last
  * newline; an initrd; a stand-in initrd tool that logs its arguments and
- * writes "new initrd", or with initrd.rc set writes "torn" and fails
+ * builds the image from the files: "new initrd" with fc-prepare's, "old
+ * initrd" without; with initrd.rc set (or initrd.fail-once, once) it
+ * writes "torn" and fails
  */
 static void apply_fixture(const char *os)
 {
@@ -4777,8 +4781,13 @@ static void apply_fixture(const char *os)
 		"case \"$1\" in -u) f=$d/boot/initrd.img-$3;; *) f=$2;; esac\n"
 		"if [ -e $d/initrd.sleep ]; then touch $d/initrd.started; sleep $(cat $d/initrd.sleep); fi\n"
 		"rc=$(cat $d/initrd.rc 2>/dev/null || echo 0)\n"
+		"if [ -e $d/initrd.fail-once ]; then rm $d/initrd.fail-once; rc=1; fi\n"
 		"if [ \"$rc\" != 0 ]; then echo torn > \"$f\"; exit $rc; fi\n"
-		"echo 'new initrd' > \"$f\"\n", root);
+		"if [ -e $d/" QLA_CONF " ] || [ -e $d/" RULES " ]; then\n"
+		"  echo 'new initrd' > \"$f\"\n"
+		"else\n"
+		"  echo 'old initrd' > \"$f\"\n"
+		"fi\n", root);
 	fclose(fp);
 	chmod(p, 0755);
 	snprintf(fab_prep_initrd_cmd, sizeof(fab_prep_initrd_cmd), "%s", p);
@@ -4904,17 +4913,17 @@ void test_prep_apply(void)
 	free(out);
 
 	/*
-	 * Again before the reboot: the files are set, the module still runs
-	 * in initiator mode, so only the rebuild. The first record stays as
-	 * fc-prepare.txn.T1.
+	 * Again before the reboot: the files are set and the module still
+	 * runs in initiator mode, but the initrd is the one T1 built for
+	 * these files, so nothing to do; T1 stays the record.
 	 */
 	strcpy(fab_prep_txn_id, "T2");
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
-	TEST_CHECK_(strstr(out, "  running ") && !strstr(out, "  new ") &&
-		    !strstr(out, "  changed "), "%s", out);
+	TEST_CHECK_(strstr(out, "nothing to install: ") && !strstr(out, "  running "),
+		    "%s", out);
 	free(out);
 	TEST_CHECK(installed());
-	m = slurp_rel(MANIFEST ".T1");
+	m = slurp_rel(MANIFEST);
 	TEST_CHECK(m && strstr(m, "id T1\n"));
 	free(m);
 	apply_teardown();
@@ -5468,6 +5477,237 @@ void test_prep_apply_metadata(void)
 	apply_teardown();
 }
 
+/* Lines in initrd.log: the times the initrd tool ran */
+static int tool_runs(void)
+{
+	char	*log = slurp_rel("initrd.log"), *c;
+	int	 n = 0;
+
+	for (c = log; c && *c; c++)
+		n += *c == '\n';
+	free(log);
+	return n;
+}
+
+/*
+ * A rollback rebuilds the initrd from the restored files with the same
+ * tool; only when that fails too is the backup copied back
+ */
+void test_prep_apply_initrd_rollback(void)
+{
+	char		 p[1024], *out;
+	struct stat	 st;
+
+	apply_fixture(OS_DEBIAN);
+	put_file("initrd.fail-once", "");
+	TEST_CHECK(apply_run(&out) == 5);
+	TEST_CHECK_(strstr(out, "/boot/initrd.img-" REL " from the restored files\n") &&
+		    !strstr(out, "by copy"), "%s", out);
+	free(out);
+	TEST_CHECK(tool_runs() == 2 && untouched());
+	apply_teardown();
+
+	/* The tool fails both times: the copy, with its mode, and a warning */
+	apply_fixture(OS_DEBIAN);
+	put_file("etc/kernel/proxmox-boot-uuids", "1234-ABCD\n");
+	put_file("initrd.rc", "1\n");
+	snprintf(p, sizeof(p), "%s/" INITRD, root);
+	TEST_ASSERT(chmod(p, 0600) == 0);
+	TEST_CHECK(apply_run(&out) == 5);
+	TEST_CHECK_(strstr(out, "  proxmox-boot-tool: update-initramfs runs its hook") &&
+		    strstr(out, "  warning: the rebuild failed; restored ") &&
+		    strstr(out, "  warning: run proxmox-boot-tool refresh"), "%s", out);
+	free(out);
+	TEST_CHECK(tool_runs() == 2 && untouched());
+	TEST_CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0600);
+	apply_teardown();
+
+	/* Neither works: exit 6 */
+	apply_fixture(OS_DEBIAN);
+	put_file("initrd.rc", "1\n");
+	strcpy(fab_prep_fail_at, "restore:initrd");
+	TEST_CHECK(apply_run(&out) == 6);
+	TEST_CHECK_(strstr(out, "rollback incomplete; by hand:\n") != NULL, "%s", out);
+	free(out);
+	apply_teardown();
+}
+
+/* An edit made after --apply is never overwritten by a rollback */
+void test_prep_recover_foreign_existing(void)
+{
+	char *out;
+
+	/* /etc/initramfs-tools/modules existed before and was edited since */
+	apply_fixture(OS_DEBIAN);
+	TEST_CHECK(killed_at("rebuilt", 0));
+	put_file(MODULES, "edited\n");
+	TEST_CHECK(recover_run(&out) == 6);
+	TEST_CHECK_(strstr(out, MODULES " holds neither what fc-prepare wrote nor ") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(holds(MODULES, "edited\n"));
+	apply_teardown();
+
+	/* The initrd was rebuilt by someone else since */
+	apply_fixture(OS_DEBIAN);
+	TEST_CHECK(killed_at("rebuilt", 0));
+	put_file(INITRD, "other initrd\n");
+	TEST_CHECK(recover_run(&out) == 6);
+	TEST_CHECK_(strstr(out, INITRD " holds neither the image fc-prepare built nor ") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(holds(INITRD, "other initrd\n") && holds(MODULES, OLD_MODULES));
+	TEST_CHECK(tool_runs() == 1);
+	apply_teardown();
+}
+
+/* Failures before anything is installed: exit 1, nothing left */
+void test_prep_apply_error_before_install(void)
+{
+	static const char *const at[] = {
+		"backup:1=ENOSPC", "backup:2=ENOSPC", "stage:1=ENOSPC", "stage:3",
+	};
+	char		 p[1024], *out;
+	struct statvfs	 vfs;
+	size_t		 i;
+	int		 fd;
+
+	for (i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+		TEST_CASE(at[i]);
+		apply_fixture(OS_DEBIAN);
+		strcpy(fab_prep_fail_at, at[i]);
+		TEST_CHECK(apply_run(&out) == 1);
+		TEST_CHECK_(strstr(err, i < 3 ? "No space left on device" : "Input/output error") != NULL,
+			    "%s", err);
+		free(out);
+		TEST_CHECK(untouched() && holds(MANIFEST, NULL) &&
+			   count_named(".mhvtl-bak.") == 0);
+		apply_teardown();
+	}
+
+	/* fc-prepare creates no directories */
+	TEST_CASE("no rules.d");
+	apply_fixture(OS_DEBIAN);
+	del_file("etc/udev/rules.d/.keep");
+	snprintf(p, sizeof(p), "%s/etc/udev/rules.d", root);
+	TEST_ASSERT(rmdir(p) == 0);
+	TEST_CHECK(apply_run(&out) == 1);
+	TEST_CHECK_(strstr(err, "/etc/udev/rules.d: no such directory") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(untouched() && holds(MANIFEST, NULL) && tool_runs() == 0);
+	apply_teardown();
+
+	/* /boot can't hold the backup, the new image and a restore copy */
+	TEST_CASE("no room");
+	apply_fixture(OS_DEBIAN);
+	snprintf(p, sizeof(p), "%s/" INITRD, root);
+	TEST_ASSERT(statvfs(p, &vfs) == 0);
+	TEST_ASSERT(truncate(p, (off_t)(vfs.f_bavail * vfs.f_frsize / 5 * 2)) == 0);
+	TEST_CHECK(apply_run(&out) == 1);
+	TEST_CHECK_(strstr(err, "less room than 3 times its size") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(holds(MANIFEST, NULL) && tool_runs() == 0 &&
+		   count_named(".mhvtl-bak.") == 0);
+	apply_teardown();
+
+	/* Another fc-prepare holds the lock */
+	TEST_CASE("lock");
+	apply_fixture(OS_DEBIAN);
+	put_file("var/lib/mhvtl/fc-prepare.lock", "");
+	snprintf(p, sizeof(p), "%s/var/lib/mhvtl/fc-prepare.lock", root);
+	fd = open(p, O_RDWR);
+	TEST_ASSERT(fd >= 0 && flock(fd, LOCK_EX) == 0);
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "another fc-prepare holds") != NULL, "%s", err);
+	free(out);
+	TEST_CHECK(recover_run(&out) == 2);
+	free(out);
+	close(fd);
+	TEST_CHECK(untouched() && holds(MANIFEST, NULL));
+	apply_teardown();
+}
+
+/* Run again with nothing changed: no second backup, no second rebuild */
+void test_prep_apply_again(void)
+{
+	char *out;
+
+	apply_fixture(OS_DEBIAN);
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(installed() && tool_runs() == 1);
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "nothing to install") != NULL, "%s", out);
+	free(out);
+	TEST_CHECK(tool_runs() == 1 && count_named(".mhvtl-bak.") == 2);
+
+	/* The initrd changed since (a kernel update rebuilt it): rebuild */
+	put_file(INITRD, "rebuilt elsewhere\n");
+	strcpy(fab_prep_txn_id, "T2");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "nothing to install") == NULL, "%s", out);
+	free(out);
+	TEST_CHECK(tool_runs() == 2 && holds(INITRD, "new initrd\n"));
+	TEST_CHECK(holds(INITRD ".mhvtl-bak.T2", "rebuilt elsewhere\n"));
+	apply_teardown();
+
+	/* A rebuild that changes nothing is worth a warning */
+	apply_fixture(OS_DEBIAN);
+	put_file(INITRD, "new initrd\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "/boot/initrd.img-" REL " is the same as before the rebuild\n") != NULL,
+		    "%s", out);
+	free(out);
+	apply_teardown();
+}
+
+#define OS_SUSE	"NAME=\"openSUSE Tumbleweed\"\nID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n"
+
+/* SUSE's dracut names the image /boot/initrd-<release> */
+void test_prep_apply_suse_initrd(void)
+{
+	char *out, *log;
+
+	apply_fixture(OS_SUSE);
+	del_file("boot/initramfs-" REL ".img");
+	put_file("boot/initrd-" REL, OLD_INITRD);
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(holds("boot/initrd-" REL, "new initrd\n") &&
+		   holds("boot/initrd-" REL ".mhvtl-bak.T1", OLD_INITRD));
+	log = slurp_rel("initrd.log");
+	TEST_CHECK_(log && strstr(log, "-f ") && strstr(log, "/boot/initrd-" REL " " REL "\n"),
+		    "%s", log);
+	free(log);
+	apply_teardown();
+
+	/* Both names: which one dracut rebuilds is unclear */
+	apply_fixture(OS_SUSE);
+	put_file("boot/initrd-" REL, OLD_INITRD);
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "/boot/initrd-" REL ": which initrd the tool rebuilds is unclear") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(holds(QLA_CONF, NULL) && holds(MANIFEST, NULL) &&
+		   count_named(".mhvtl-bak.") == 0 && tool_runs() == 0);
+	apply_teardown();
+}
+
+/* A commented-out rule doesn't count as set */
+void test_prep_apply_commented_rule(void)
+{
+	char *out, *rules;
+
+	apply_fixture(OS_DEBIAN);
+	put_file(RULES, "# " NEW_RULES);
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	rules = slurp_rel(RULES);
+	TEST_CHECK_(rules && !strcmp(rules, "# " NEW_RULES NEW_RULES), "%s", rules);
+	free(rules);
+	apply_teardown();
+}
+
 /* A disk appears behind host7 after the backups */
 static void add_disk_hook(const char *at)
 {
@@ -5909,6 +6149,12 @@ TEST_LIST = {
 	{ "prep_manifest_invalid", test_prep_manifest_invalid },
 	{ "prep_apply_tool_holds_lock", test_prep_apply_tool_holds_lock },
 	{ "prep_apply_metadata", test_prep_apply_metadata },
+	{ "prep_apply_initrd_rollback", test_prep_apply_initrd_rollback },
+	{ "prep_recover_foreign_existing", test_prep_recover_foreign_existing },
+	{ "prep_apply_error_before_install", test_prep_apply_error_before_install },
+	{ "prep_apply_again", test_prep_apply_again },
+	{ "prep_apply_suse_initrd", test_prep_apply_suse_initrd },
+	{ "prep_apply_commented_rule", test_prep_apply_commented_rule },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

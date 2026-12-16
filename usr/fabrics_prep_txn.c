@@ -31,6 +31,13 @@
  *	recovering <rollback steps done>
  *	initrd <path>
  *	initrd-backup <path>
+ *	release <kernel release>	the initrd's kernel
+ *	tool update-initramfs|dracut	what rebuilds it
+ *	content fnv1a64:<hex>	the target files as --apply leaves them
+ *	initrd-mode <octal>
+ *	initrd-owner <uid> <gid>
+ *	initrd-selinux <context>|-
+ *	initrd-new fnv1a64:<hex>|-	the rebuilt initrd, once rebuilt
  *	file <path>		then, for that file:
  *	existed 0|1
  *	mode <octal>
@@ -82,6 +89,10 @@ struct txn {
 	char		initrd_backup[PATHLEN];
 	int		n;
 	struct txn_file	f[PLAN_FILES];
+	char		release[128];
+	char		tool[24];
+	char		content[SUM_LEN];
+	struct txn_file	im;		/* the initrd: meta, sum = initrd-new */
 	int		lock;		/* not recorded: the lock's fd */
 };
 
@@ -111,7 +122,10 @@ static void point(const char *fmt, ...)
 	}
 }
 
-/* Test hook: whether the comma-separated fab_prep_fail_at names this */
+/*
+ * Test hook: whether the comma-separated fab_prep_fail_at names this;
+ * "<name>=ENOSPC" fails with ENOSPC, else EIO
+ */
 static int fail_at(const char *fmt, ...)
 {
 	char		 name[64];
@@ -124,8 +138,9 @@ static int fail_at(const char *fmt, ...)
 	va_end(ap);
 	k = strlen(name);
 	while (*s) {
-		if (!strncmp(s, name, k) && (s[k] == ',' || !s[k])) {
-			errno = EIO;
+		if (!strncmp(s, name, k) && (s[k] == ',' || s[k] == '=' || !s[k])) {
+			errno = s[k] == '=' && !strncmp(s + k, "=ENOSPC", 7) ?
+				ENOSPC : EIO;
 			return 1;
 		}
 		s += strcspn(s, ",");
@@ -134,16 +149,22 @@ static int fail_at(const char *fmt, ...)
 	return 0;
 }
 
-static void sum_buf(const char *data, size_t len, char *sum)
+#define FNV_BASIS	0xcbf29ce484222325ULL
+
+static unsigned long long fnv(unsigned long long h, const char *data, size_t len)
 {
-	unsigned long long	h = 0xcbf29ce484222325ULL;
-	size_t			i;
+	size_t i;
 
 	for (i = 0; i < len; i++) {
 		h ^= (unsigned char)data[i];
 		h *= 0x100000001b3ULL;
 	}
-	snprintf(sum, SUM_LEN, "fnv1a64:%016llx", h);
+	return h;
+}
+
+static void sum_buf(const char *data, size_t len, char *sum)
+{
+	snprintf(sum, SUM_LEN, "fnv1a64:%016llx", fnv(FNV_BASIS, data, len));
 }
 
 /* A whole file (real path), "" when empty: malloc'd, or NULL with errno */
@@ -188,16 +209,29 @@ fail:
 	return NULL;
 }
 
-/* The checksum of a file (real path): 0, or -1 with errno */
+/* The checksum of a file (real path): 0, or -1 with errno. Streams. */
 static int sum_file(const char *path, char *sum)
 {
-	size_t	 len;
-	char	*data = slurp(path, &len);
+	static char		buf[65536];
+	unsigned long long	h = FNV_BASIS;
+	ssize_t			k;
+	int			fd = open(path, O_RDONLY | O_CLOEXEC), e;
 
-	if (!data)
+	if (fd < 0)
 		return -1;
-	sum_buf(data, len, sum);
-	free(data);
+	while ((k = read(fd, buf, sizeof(buf))) != 0) {
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k < 0) {
+			e = errno;
+			close(fd);
+			errno = e;
+			return -1;
+		}
+		h = fnv(h, buf, k);
+	}
+	close(fd);
+	snprintf(sum, SUM_LEN, "fnv1a64:%016llx", h);
 	return 0;
 }
 
@@ -268,14 +302,33 @@ static int set_meta(int fd, const struct txn_file *f)
 	return 0;
 }
 
+/* mode, owner and SELinux context of path (real) into f: 0, or -1 */
+static int get_meta(const char *path, struct txn_file *f)
+{
+	struct stat	st;
+	ssize_t		k;
+
+	if (lstat(path, &st))
+		return -1;
+	f->mode = st.st_mode & 07777;
+	f->uid = st.st_uid;
+	f->gid = st.st_gid;
+	k = lgetxattr(path, "security.selinux", f->selinux, sizeof(f->selinux) - 1);
+	if (k < 0 && errno != ENODATA && errno != ENOTSUP)
+		return -1;
+	f->selinux[k < 0 ? 0 : k] = '\0';
+	return 0;
+}
+
 /*
  * Write data to a new file dst (real path; excl: it must not exist), with
  * meta (or mode only), fsync it, then its directory. src instead of data:
- * a copy of that file.
+ * a copy of that file. On failure dst is removed. fail: the fail_at test
+ * hook that fails the write.
  */
 static int put_sync(const char *dst, const char *data, size_t len,
 		    const char *src, const struct txn_file *meta,
-		    unsigned mode, int excl)
+		    unsigned mode, int excl, const char *fail)
 {
 	char	 chunk[65536];
 	ssize_t	 k;
@@ -297,6 +350,8 @@ static int put_sync(const char *dst, const char *data, size_t len,
 		if (k < 0 || write_all(out, chunk, k))
 			e = errno;
 	}
+	if (!e && fail && fail_at("%s", fail))
+		e = errno;
 	if (!e && (meta ? set_meta(out, meta) : fchmod(out, mode)))
 		e = errno;
 	if (!e && fsync(out))
@@ -305,6 +360,8 @@ static int put_sync(const char *dst, const char *data, size_t len,
 		e = errno;
 	if (!e && sync_dir(dst))
 		e = errno;
+	if (e)
+		unlink(dst);
 done:
 	if (in >= 0)
 		close(in);
@@ -385,8 +442,13 @@ static int txn_save(const struct txn *t, const char *label)
 	fprintf(fp, TXN_MAGIC "\nid %s\nphase %s\n", t->id, t->phase);
 	if (t->outcome[0])
 		fprintf(fp, "outcome %s\n", t->outcome);
-	fprintf(fp, "recovering %d\ninitrd %s\ninitrd-backup %s\n",
-		t->recovering, t->initrd, t->initrd_backup);
+	fprintf(fp, "recovering %d\ninitrd %s\ninitrd-backup %s\nrelease %s\n"
+		"tool %s\ncontent %s\ninitrd-mode %04o\ninitrd-owner %u %u\n"
+		"initrd-selinux %s\ninitrd-new %s\n",
+		t->recovering, t->initrd, t->initrd_backup, t->release, t->tool,
+		t->content, t->im.mode, t->im.uid, t->im.gid,
+		t->im.selinux[0] ? t->im.selinux : "-",
+		t->im.sum[0] ? t->im.sum : "-");
 	for (i = 0; i < t->n; i++) {
 		const struct txn_file *f = &t->f[i];
 
@@ -431,29 +493,31 @@ static int only(const char *s, const char *chars, size_t max)
 
 #define ALNUM	"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
-/* /boot/initrd.img-<r>, /boot/initramfs-<r>.img or /boot/initrd-<r> */
-static int valid_initrd(const char *s)
+static int valid_sum(const char *s)
 {
-	static const char *const pre[] = {
-		"/boot/initrd.img-", "/boot/initramfs-", "/boot/initrd-",
-	};
-	char	rel[256];
-	size_t	i, k;
+	return !strncmp(s, "fnv1a64:", 8) && strlen(s) == 24 &&
+	       only(s + 8, "0123456789abcdef", 17);
+}
 
-	for (i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) {
-		k = strlen(pre[i]);
-		if (strncmp(s, pre[i], k))
-			continue;
-		snprintf(rel, sizeof(rel), "%s", s + k);
-		if (i == 1) {
-			k = strlen(rel);
-			if (k < 5 || strcmp(rel + k - 4, ".img"))
-				return 0;
-			rel[k - 4] = '\0';
-		}
-		return only(rel, ALNUM "._+~-", 128);
-	}
-	return 0;
+static int valid_context(const char *s)
+{
+	for (; *s; s++)
+		if (*s <= ' ' || *s > '~')
+			return 0;
+	return 1;
+}
+
+/* An initrd of the tool for release, as find_initrd() names it */
+static int valid_initrd(const struct txn *t)
+{
+	char	a[PATHLEN], b[PATHLEN];
+
+	if (!strcmp(t->tool, "update-initramfs"))
+		return !prep_mkpath(a, "/boot/initrd.img-%s", t->release) &&
+		       !strcmp(a, t->initrd);
+	return !prep_mkpath(a, "/boot/initramfs-%s.img", t->release) &&
+	       !prep_mkpath(b, "/boot/initrd-%s", t->release) &&
+	       (!strcmp(a, t->initrd) || !strcmp(b, t->initrd));
 }
 
 /* NULL when t is a record --apply could have written, else what isn't */
@@ -473,8 +537,15 @@ static const char *txn_check(const struct txn *t)
 		return "outcome";
 	if (t->recovering < 0 || t->recovering > t->n + 1)
 		return "recovering";
-	if (!valid_initrd(t->initrd))
+	if (strcmp(t->tool, "update-initramfs") && strcmp(t->tool, "dracut"))
+		return "tool";
+	if (!only(t->release, ALNUM "._+~-", sizeof(t->release)))
+		return "release";
+	if (!valid_initrd(t))
 		return "initrd";
+	if (!valid_sum(t->content) || (t->im.sum[0] && !valid_sum(t->im.sum)) ||
+	    t->im.mode > 07777 || !valid_context(t->im.selinux))
+		return "content or initrd-*";
 	if (prep_mkpath(want, "%s.mhvtl-bak.%s", t->initrd, t->id) ||
 	    strcmp(want, t->initrd_backup))
 		return "initrd-backup";
@@ -495,13 +566,10 @@ static const char *txn_check(const struct txn *t)
 		    prep_mkpath(want, "%s.mhvtl-bak.%s", f->path, t->id) ||
 		    strcmp(want, f->backup) : f->backup[0] != '\0')
 			return "backup";
-		if (strncmp(f->sum, "fnv1a64:", 8) ||
-		    !only(f->sum + 8, "0123456789abcdef", 17) ||
-		    strlen(f->sum) != 24)
+		if (!valid_sum(f->sum))
 			return "new";
-		for (j = 0; f->selinux[j]; j++)
-			if (f->selinux[j] <= ' ' || f->selinux[j] > '~')
-				return "selinux";
+		if (!valid_context(f->selinux))
+			return "selinux";
 	}
 	return NULL;
 }
@@ -571,6 +639,22 @@ static int txn_load(struct txn *t, char *errbuf, size_t errlen)
 			snprintf(t->initrd, sizeof(t->initrd), "%s", v);
 		} else if (!strcmp(line, "initrd-backup")) {
 			snprintf(t->initrd_backup, sizeof(t->initrd_backup), "%s", v);
+		} else if (!strcmp(line, "release")) {
+			snprintf(t->release, sizeof(t->release), "%s", v);
+		} else if (!strcmp(line, "tool")) {
+			snprintf(t->tool, sizeof(t->tool), "%s", v);
+		} else if (!strcmp(line, "content")) {
+			snprintf(t->content, sizeof(t->content), "%s", v);
+		} else if (!strcmp(line, "initrd-mode")) {
+			bad = sscanf(v, "%o", &t->im.mode) != 1;
+		} else if (!strcmp(line, "initrd-owner")) {
+			bad = sscanf(v, "%u %u", &t->im.uid, &t->im.gid) != 2;
+		} else if (!strcmp(line, "initrd-selinux")) {
+			snprintf(t->im.selinux, sizeof(t->im.selinux), "%s",
+				 strcmp(v, "-") ? v : "");
+		} else if (!strcmp(line, "initrd-new")) {
+			snprintf(t->im.sum, sizeof(t->im.sum), "%s",
+				 strcmp(v, "-") ? v : "");
 		} else if (!strcmp(line, "file")) {
 			if (t->n == PLAN_FILES) {
 				bad = 1;
@@ -673,13 +757,12 @@ static void print_undo(FILE *out, const struct txn *t)
  * it, then renamed over it. step names the fail_at test hook.
  */
 static int restore(const char *backup, const char *path,
-		   const struct txn_file *f, unsigned mode, const char *id,
-		   const char *step)
+		   const struct txn_file *f, const char *id, const char *step)
 {
 	char tmp[PATHLEN];
 
 	if (prep_mkpath(tmp, "%s.mhvtl-restore.%s", path, id) ||
-	    put_sync(tmp, NULL, 0, backup, f, mode, 0))
+	    put_sync(tmp, NULL, 0, backup, f, 0, 0, NULL))
 		return -1;
 	if (fail_at("restore:%s", step) || rename(tmp, path)) {
 		int e = errno;
@@ -699,8 +782,11 @@ static int undo_file(FILE *out, const struct txn *t, int i)
 	char			 sum[SUM_LEN], step[16];
 	int			 r;
 
-	if (real(p, f->path) || real(s, f->staged))
+	if (real(p, f->path) || real(s, f->staged) ||
+	    prep_mkpath(b, "%s.mhvtl-restore.%s", p, t->id))
 		return -1;
+	/* A restore killed before its rename */
+	unlink(b);
 	if (f->existed) {
 		if (real(b, f->backup))
 			return -1;
@@ -712,7 +798,13 @@ static int undo_file(FILE *out, const struct txn *t, int i)
 		}
 		snprintf(step, sizeof(step), "%d", i + 1);
 		if (r != 1) {
-			if (restore(b, p, f, f->mode, t->id, step)) {
+			/* What --apply wrote, or someone's edit to keep */
+			if (sum_file(p, sum) || strcmp(sum, f->sum)) {
+				fprintf(out, "  %s holds neither what fc-prepare wrote nor %s; left in place\n",
+					p, b);
+				return -1;
+			}
+			if (restore(b, p, f, t->id, step)) {
 				fprintf(out, "  cannot restore %s from %s: %s\n",
 					p, b, strerror(errno));
 				return -1;
@@ -741,29 +833,68 @@ static int undo_file(FILE *out, const struct txn *t, int i)
 	return 0;
 }
 
-/* Put the previous initrd back: 0, or -1 with the reason printed */
-static int undo_initrd(FILE *out, const struct txn *t)
-{
-	char		p[PATHLEN], b[PATHLEN];
-	struct stat	st;
-	int		r;
+static int run_initrd(FILE *out, const struct txn *t);
+static int sync_file(const char *path);
 
-	if (real(p, t->initrd) || real(b, t->initrd_backup))
+/* Whether the initrd tool runs proxmox-boot-tool's hook here */
+static int proxmox(void)
+{
+	char p[PATHLEN];
+
+	return !real(p, "/etc/kernel/proxmox-boot-uuids") && !access(p, F_OK);
+}
+
+/*
+ * Put the previous initrd back. The files are restored by then, so the
+ * tool rebuilds it from them as the distribution would, hooks included
+ * (proxmox-boot-tool copies it to the ESPs). Only when that fails is the
+ * backup copied back. 0, or -1 with the reason printed.
+ */
+static int undo_initrd(FILE *out, struct txn *t)
+{
+	char	p[PATHLEN], b[PATHLEN], sum[SUM_LEN];
+	int	r;
+
+	if (real(p, t->initrd) || prep_mkpath(b, "%s.mhvtl-restore.%s", p, t->id))
 		return -1;
-	if (stat(b, &st)) {
+	unlink(b);
+	if (real(b, t->initrd_backup))
+		return -1;
+	r = same_file(p, b);
+	if (r == 1)
+		return 0;
+	if (r < 0 && access(b, R_OK)) {
 		fprintf(out, "  cannot read the previous initrd %s: %s\n", b,
 			strerror(errno));
 		return -1;
 	}
-	r = same_file(p, b);
-	if (r == 1)
+	if (t->im.sum[0]) {
+		if (sum_file(p, sum) || strcmp(sum, t->im.sum)) {
+			fprintf(out, "  %s holds neither the image fc-prepare built nor %s; left in place\n",
+				p, b);
+			return -1;
+		}
+		/* Rebuilt below: from here on its image is not the one recorded */
+		t->im.sum[0] = '\0';
+		if (txn_save(t, "recovering")) {
+			fprintf(out, "  cannot update the manifest: %s\n",
+				strerror(errno));
+			return -1;
+		}
+	}
+	if (!fail_at("rollback-rebuild") && !run_initrd(out, t) && !sync_file(p)) {
+		fprintf(out, "  rebuilt %s from the restored files\n", p);
 		return 0;
-	if (restore(b, p, NULL, st.st_mode & 07777, t->id, "initrd")) {
+	}
+	if (restore(b, p, &t->im, t->id, "initrd")) {
 		fprintf(out, "  cannot restore %s from %s: %s\n", p, b,
 			strerror(errno));
 		return -1;
 	}
-	fprintf(out, "  restored %s from %s\n", p, b);
+	fprintf(out, "  warning: the rebuild failed; restored %s from %s by copy\n",
+		p, b);
+	if (proxmox())
+		fprintf(out, "  warning: run proxmox-boot-tool refresh, so the boot partitions get it too\n");
 	return 0;
 }
 
@@ -885,8 +1016,8 @@ static int find_initrd(const struct prep_plan *pl, char *path, char *errbuf,
 	return 0;
 }
 
-/* The initrd tool of pl's distribution, by absolute path: 0, or -1 */
-static int initrd_tool(const struct prep_plan *pl, char *tool, size_t len)
+/* The initrd tool name, by absolute path: 0, or -1 */
+static int initrd_tool(const char *name, char *tool, size_t len)
 {
 	static const char *const dirs[] = { "/usr/sbin", "/sbin", "/usr/bin", "/bin" };
 	size_t i;
@@ -899,8 +1030,7 @@ static int initrd_tool(const struct prep_plan *pl, char *tool, size_t len)
 	if (fab_prep_root[0])
 		return -1;
 	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
-		snprintf(tool, len, "%s/%s", dirs[i],
-			 pl->dist == DISTRO_DEBIAN ? "update-initramfs" : "dracut");
+		snprintf(tool, len, "%s/%s", dirs[i], name);
 		if (!access(tool, X_OK))
 			return 0;
 	}
@@ -912,26 +1042,25 @@ static int initrd_tool(const struct prep_plan *pl, char *tool, size_t len)
  * shell. The kernel is named, so the image backed up is the one rebuilt
  * (update-initramfs -u alone takes the newest kernel).
  */
-static int run_initrd(FILE *out, const struct prep_plan *pl,
-		      const struct txn *t)
+static int run_initrd(FILE *out, const struct txn *t)
 {
 	char		 tool[PATHLEN], img[PATHLEN];
-	const char	*name, *argv[6];
+	const char	*name = t->tool, *argv[6];
 	pid_t		 pid;
 	int		 status;
 
-	if (real(img, t->initrd) || initrd_tool(pl, tool, sizeof(tool)))
+	if (real(img, t->initrd) || initrd_tool(name, tool, sizeof(tool))) {
+		fprintf(out, "  no %s to run\n", name);
 		return -1;
-	if (pl->dist == DISTRO_DEBIAN) {
+	}
+	if (!strcmp(name, "update-initramfs")) {
 		/* update-initramfs(8): -u -k <version> */
-		name = "update-initramfs";
 		argv[0] = name, argv[1] = "-u", argv[2] = "-k";
-		argv[3] = pl->release, argv[4] = NULL;
+		argv[3] = t->release, argv[4] = NULL;
 	} else {
 		/* dracut(8): dracut [OPTION...] [<image> [<kernel version>]] */
-		name = "dracut";
 		argv[0] = name, argv[1] = "-f", argv[2] = img;
-		argv[3] = pl->release, argv[4] = NULL;
+		argv[3] = t->release, argv[4] = NULL;
 	}
 	fprintf(out, "  running %s %s %s %s\n", tool, argv[1], argv[2], argv[3]);
 	fflush(NULL);
@@ -999,15 +1128,20 @@ static char *fingerprint(const char *text, const struct prep_plan *pl)
 
 /*
  * The files of pl as t records them, with the new content: a file whose
- * content would not change is left out. 0; 2 refused; -1 error.
+ * content would not change is left out. seen gets what each file held,
+ * as fingerprint() puts it; t->content what they will hold. 0; 2
+ * refused; -1 error.
  */
-static int txn_plan(struct txn *t, const struct prep_plan *pl, char *errbuf,
-		    size_t errlen)
+static int txn_plan(struct txn *t, const struct prep_plan *pl, char *seen,
+		    size_t seenlen, char *errbuf, size_t errlen)
 {
 	struct stat	 st;
-	char		 p[PATHLEN], *old;
-	size_t		 olen;
-	ssize_t		 k;
+	static const char *const targets[] = {
+		QLA_CONF, EFCT_RULES, INITRAMFS_MODULES, DRACUT_EFCT_CONF,
+	};
+	char		 p[PATHLEN], *old, *sl, sum[SUM_LEN], after[1024] = "";
+	char		 planned[PLAN_FILES][SUM_LEN];
+	size_t		 olen, sk = 0, ak = 0, j;
 	int		 i, nl;
 
 	for (i = 0; i < pl->n; i++) {
@@ -1025,24 +1159,15 @@ static int txn_plan(struct txn *t, const struct prep_plan *pl, char *errbuf,
 				return 2;
 			}
 			old = slurp(p, &olen);
-			if (!old) {
+			if (!old || get_meta(p, f)) {
 				prep_set_err(errbuf, errlen, "cannot read %s: %s", p,
 					strerror(errno));
-				return -1;
-			}
-			f->existed = 1;
-			f->mode = st.st_mode & 07777;
-			f->uid = st.st_uid;
-			f->gid = st.st_gid;
-			k = lgetxattr(p, "security.selinux", f->selinux,
-				      sizeof(f->selinux) - 1);
-			if (k < 0 && errno != ENODATA && errno != ENOTSUP) {
-				prep_set_err(errbuf, errlen, "cannot read the SELinux context of %s: %s",
-					p, strerror(errno));
 				free(old);
 				return -1;
 			}
-			f->selinux[k < 0 ? 0 : k] = '\0';
+			f->existed = 1;
+			sum_buf(old, olen, sum);
+			sk += snprintf(seen + sk, seenlen - sk, "%s %s\n", f->path, sum);
 			if (prep_mkpath(f->backup, "%s.mhvtl-bak.%s", f->path,
 				   t->id)) {
 				free(old);
@@ -1052,6 +1177,16 @@ static int txn_plan(struct txn *t, const struct prep_plan *pl, char *errbuf,
 			f->mode = 0644;
 			f->uid = geteuid();
 			f->gid = getegid();
+			sk += snprintf(seen + sk, seenlen - sk, "%s absent %d\n",
+				       f->path, ENOENT);
+			/* fc-prepare creates files, not directories */
+			sl = strrchr(p, '/');
+			*sl = '\0';
+			if (stat(p, &st) || !S_ISDIR(st.st_mode)) {
+				prep_set_err(errbuf, errlen, "%s: no such directory", p);
+				return -1;
+			}
+			*sl = '/';
 		} else {
 			prep_set_err(errbuf, errlen, "cannot read %s: %s", p,
 				strerror(errno));
@@ -1065,6 +1200,8 @@ static int txn_plan(struct txn *t, const struct prep_plan *pl, char *errbuf,
 			return -1;
 		}
 		f->len = strlen(f->data);
+		sum_buf(f->data, f->len, f->sum);
+		snprintf(planned[i], SUM_LEN, "%s", f->sum);
 		if (old && f->len == olen && !memcmp(old, f->data, olen)) {
 			free(old);
 			free(f->data);
@@ -1072,11 +1209,34 @@ static int txn_plan(struct txn *t, const struct prep_plan *pl, char *errbuf,
 			continue;
 		}
 		free(old);
-		sum_buf(f->data, f->len, f->sum);
-		if (prep_mkpath(f->staged, "%s.mhvtl-new.%s", f->path, t->id))
+		if (prep_mkpath(f->staged, "%s.mhvtl-new.%s", f->path, t->id) ||
+		    real(p, f->staged))
 			return -1;
+		/* Names this transaction removes again must be its own */
+		if (!lstat(p, &st) || (f->existed && (real(p, f->backup) || !lstat(p, &st)))) {
+			prep_set_err(errbuf, errlen, "%s exists already", p);
+			return -1;
+		}
 		t->n++;
 	}
+	/*
+	 * All the files fc-prepare writes as this transaction leaves them,
+	 * whichever it changes: a later run finds the same when nothing
+	 * changed since
+	 */
+	for (j = 0; j < sizeof(targets) / sizeof(targets[0]); j++) {
+		for (i = 0; i < pl->n && strcmp(pl->f[i].path, targets[j]); i++)
+			;
+		if (i < pl->n)
+			snprintf(sum, sizeof(sum), "%s", planned[i]);
+		else if (real(p, targets[j]) || sum_file(p, sum))
+			snprintf(sum, sizeof(sum), "absent");
+		ak += snprintf(after + ak, sizeof(after) - ak, "%s %s\n",
+			       targets[j], sum);
+	}
+	if (sk >= seenlen || ak >= sizeof(after))
+		return -1;
+	sum_buf(after, ak, t->content);
 	return 0;
 }
 
@@ -1092,6 +1252,7 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 	struct prep_plan	 pl2;
 	struct stat		 st;
 	char			 p[PATHLEN], q[PATHLEN], *text2 = NULL, *fp2;
+	char			 hook[32];
 	int			 i, k = 0, rc;
 
 	snprintf(t->phase, sizeof(t->phase), "planned");
@@ -1115,8 +1276,10 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 		if (i < t->n ? real(p, t->f[i].path) || real(q, t->f[i].backup) :
 		    real(p, t->initrd) || real(q, t->initrd_backup))
 			goto discard;
+		snprintf(hook, sizeof(hook), "backup:%d", k + 1);
 		if (stat(p, &st) ||
-		    put_sync(q, NULL, 0, p, NULL, st.st_mode & 07777, 1)) {
+		    put_sync(q, NULL, 0, p, i < t->n ? NULL : &t->im,
+			     st.st_mode & 07777, 1, hook)) {
 			prep_set_err(errbuf, errlen, "cannot back up %s to %s: %s", p,
 				q, strerror(errno));
 			goto discard;
@@ -1124,8 +1287,10 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 		point("backup:%d", ++k);
 	}
 	for (i = 0; i < t->n; i++) {
+		snprintf(hook, sizeof(hook), "stage:%d", i + 1);
 		if (real(q, t->f[i].staged) ||
-		    put_sync(q, t->f[i].data, t->f[i].len, NULL, &t->f[i], 0, 1)) {
+		    put_sync(q, t->f[i].data, t->f[i].len, NULL, &t->f[i], 0, 1,
+			     hook)) {
 			prep_set_err(errbuf, errlen, "cannot write %s: %s", q,
 				strerror(errno));
 			goto discard;
@@ -1183,12 +1348,15 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 	}
 
 	point("before-rebuild");
-	rc = run_initrd(out, pl, t);
+	rc = run_initrd(out, t);
 	point("after-rebuild");
-	if (rc || real(p, t->initrd) || sync_file(p)) {
+	if (rc || real(p, t->initrd) || sync_file(p) || sum_file(p, t->im.sum)) {
+		t->im.sum[0] = '\0';
 		prep_set_err(errbuf, errlen, "the initrd rebuild failed");
 		goto rollback;
 	}
+	if (!real(q, t->initrd_backup) && same_file(p, q) == 1)
+		fprintf(out, "  warning: %s is the same as before the rebuild\n", p);
 	snprintf(t->phase, sizeof(t->phase), "rebuilt");
 	if (txn_save(t, "rebuilt"))
 		goto rollback;
@@ -1209,7 +1377,8 @@ rollback:
 	fprintf(out, "rolling back: %s\n", errbuf);
 	return txn_rollback(out, t) ? 6 : 5;
 discard:
-	return txn_discard(out, t, 0) ? 6 : 5;
+	/* Nothing installed: an error before any change, per exit status 1 */
+	return txn_discard(out, t, 0) ? 6 : 1;
 }
 
 /* print mode: say so when a transaction was left unfinished */
@@ -1240,7 +1409,9 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 	struct statvfs		 vfs;
 	struct stat		 st;
 	char			 p[PATHLEN], q[PATHLEN], *text = NULL;
-	char			*fp1 = NULL, old_id[64] = "";
+	char			*fp1 = NULL, old_id[64] = "", seen[1024] = "";
+	char			 old_content[SUM_LEN] = "", old_new[SUM_LEN] = "";
+	char			 old_initrd[PATHLEN] = "", sum[SUM_LEN];
 	int			 i, lock, ret;
 	time_t			 now = time(NULL);
 	struct tm		 tm;
@@ -1266,8 +1437,14 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 		ret = 2;
 		goto out;
 	}
-	if (!ret)
+	if (!ret) {
 		snprintf(old_id, sizeof(old_id), "%s", t->id);
+		if (!strcmp(t->outcome, "installed")) {
+			snprintf(old_content, sizeof(old_content), "%s", t->content);
+			snprintf(old_new, sizeof(old_new), "%s", t->im.sum);
+			snprintf(old_initrd, sizeof(old_initrd), "%s", t->initrd);
+		}
+	}
 	memset(t, 0, sizeof(*t));
 	t->lock = lock;
 
@@ -1286,7 +1463,10 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 	else
 		snprintf(t->id, sizeof(t->id), "%lld.%ld", (long long)now,
 			 (long)getpid());
-	ret = txn_plan(t, &pl, errbuf, errlen);
+	snprintf(t->release, sizeof(t->release), "%s", pl.release);
+	snprintf(t->tool, sizeof(t->tool), "%s",
+		 pl.dist == DISTRO_DEBIAN ? "update-initramfs" : "dracut");
+	ret = txn_plan(t, &pl, seen, sizeof(seen), errbuf, errlen);
 	if (ret) {
 		ret = ret == 2 ? 2 : 1;
 		goto out;
@@ -1301,11 +1481,33 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 		ret = 2;
 		goto out;
 	}
-	if (prep_mkpath(t->initrd_backup, "%s.mhvtl-bak.%s", t->initrd, t->id)) {
+	/*
+	 * The files hold what the last --apply installed and its initrd is
+	 * the one it built: rebuilding again would change nothing
+	 */
+	if (!t->n && old_new[0] && !strcmp(old_content, t->content) &&
+	    !strcmp(old_initrd, t->initrd) && !real(p, t->initrd) &&
+	    !sum_file(p, sum) && !strcmp(sum, old_new)) {
+		fprintf(out, "nothing to install: %s%s records the rebuild of %s for these files\n",
+			fab_prep_root, TXN_PATH, t->initrd);
+		goto out;
+	}
+	if (prep_mkpath(t->initrd_backup, "%s.mhvtl-bak.%s", t->initrd, t->id) ||
+	    real(p, t->initrd) || real(q, t->initrd_backup)) {
 		ret = 1;
 		goto out;
 	}
-	if (initrd_tool(&pl, p, sizeof(p))) {
+	if (get_meta(p, &t->im)) {
+		prep_set_err(errbuf, errlen, "cannot read %s: %s", p, strerror(errno));
+		ret = 1;
+		goto out;
+	}
+	if (!lstat(q, &st)) {
+		prep_set_err(errbuf, errlen, "%s exists already", q);
+		ret = 1;
+		goto out;
+	}
+	if (initrd_tool(t->tool, p, sizeof(p))) {
 		prep_set_err(errbuf, errlen, fab_prep_root[0] ?
 			"a test root without a test initrd command; not running the real one" :
 			"no %s in /usr/sbin, /sbin, /usr/bin or /bin",
@@ -1318,15 +1520,17 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 		ret = 1;
 		goto out;
 	}
+	/* The backup, the new image, and a restore's copy beside it */
 	if ((unsigned long long)vfs.f_bavail * vfs.f_frsize <
-	    2ULL * (unsigned long long)st.st_size) {
-		prep_set_err(errbuf, errlen, "%s: no room for a backup of %s and a new one",
-			p, p);
+	    3ULL * (unsigned long long)st.st_size) {
+		prep_set_err(errbuf, errlen, "%s: less room than 3 times its size, for its backup, the new image and a copy when rolling back",
+			p);
 		ret = 1;
 		goto out;
 	}
-	fp1 = fingerprint(text, &pl);
-	if (!fp1) {
+	/* What the files held when planned, so an edit since then shows */
+	if (asprintf(&fp1, "%s%s", text, seen) < 0) {
+		fp1 = NULL;
 		ret = 1;
 		goto out;
 	}
@@ -1339,6 +1543,8 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 		goto out;
 	}
 	fprintf(out, "fc-prepare --apply, transaction %s:\n", t->id);
+	if (!strcmp(t->tool, "update-initramfs") && proxmox())
+		fprintf(out, "  proxmox-boot-tool: update-initramfs runs its hook, which copies the initrd to the boot partitions of /etc/kernel/proxmox-boot-uuids, also when rolling back\n");
 	ret = txn_run(out, t, &pl, fp1, ports, n, listed, n_listed, errbuf,
 		      errlen);
 out:
