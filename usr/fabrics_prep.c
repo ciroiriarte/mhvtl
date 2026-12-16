@@ -869,6 +869,108 @@ static void check_siblings(struct prep_plan *pl, FILE *out,
 	closedir(d);
 }
 
+/*
+ * Whether the value of qla2xxx option key in the words of a modprobe.d
+ * "options qla2xxx ..." line or the kernel command line (prefix
+ * "qla2xxx.") differs from want: the conflicting word in bad
+ */
+static int option_conflict(char *words, const char *prefix, const char *key,
+			   const char *want, char *bad, size_t len)
+{
+	char	*w, *save = NULL;
+	size_t	 kp = strlen(prefix), kk = strlen(key);
+
+	for (w = strtok_r(words, " \t", &save); w; w = strtok_r(NULL, " \t", &save)) {
+		if (strncmp(w, prefix, kp) || strncmp(w + kp, key, kk) ||
+		    w[kp + kk] != '=' || !strcmp(w + kp + kk + 1, want))
+			continue;
+		snprintf(bad, len, "%s", w);
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * Other settings of qlini_mode (and ql2xtgt_tape_enable when it is set):
+ * modprobe passes the options of every *.conf in these directories, and
+ * the module takes the last value, so a differing one elsewhere could win
+ * (modprobe.d(5),
+ * https://man7.org/linux/man-pages/man5/modprobe.d.5.html); the kernel
+ * command line sets qla2xxx.<option> for a built-in or initrd-loaded
+ * module too. --apply refuses, naming them; print mode warns.
+ */
+static void check_qla_options(struct prep_plan *pl, FILE *out,
+			      const char *mode, int tape)
+{
+	static const char *const dirs[] = {
+		"/etc/modprobe.d", "/run/modprobe.d", "/usr/local/lib/modprobe.d",
+		"/usr/lib/modprobe.d", "/lib/modprobe.d",
+	};
+	static const char *const keys[] = { "qlini_mode", "ql2xtgt_tape_enable" };
+	char		 p[PATHLEN], bad[128], *text, *line, *save;
+	DIR		*d;
+	struct dirent	*e;
+	size_t		 i, k, ln;
+
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		if (prep_mkpath(p, "%s%s", fab_prep_root, dirs[i]) ||
+		    !(d = opendir(p)))
+			continue;
+		while ((e = readdir(d))) {
+			k = strlen(e->d_name);
+			if (k < 5 || strcmp(e->d_name + k - 5, ".conf") ||
+			    prep_mkpath(p, "%s/%s", dirs[i], e->d_name) ||
+			    !strcmp(p, QLA_CONF) ||
+			    prep_mkpath(p, "%s%s/%s", fab_prep_root, dirs[i],
+					e->d_name) || !(text = read_all(p)))
+				continue;
+			save = NULL;
+			for (line = strtok_r(text, "\n", &save), ln = 1; line;
+			     line = strtok_r(NULL, "\n", &save), ln++) {
+				line += strspn(line, " \t");
+				if (strncmp(line, "options", 7) ||
+				    !strchr(" \t", line[7]))
+					continue;
+				line += 7 + strspn(line + 7, " \t");
+				if (strncmp(line, "qla2xxx", 7) ||
+				    !strchr(" \t", line[7]))
+					continue;
+				for (k = 0; k < (tape ? 2u : 1u); k++) {
+					char words[1024];
+
+					snprintf(words, sizeof(words), "%s", line + 7);
+					if (!option_conflict(words, "", keys[k],
+							     k ? "1" : mode, bad,
+							     sizeof(bad)))
+						continue;
+					fprintf(out, "  warning: %s/%s sets %s; it conflicts with the line below\n",
+						dirs[i], e->d_name, bad);
+					refuse(pl, "%s/%s line %zu sets %s, which conflicts with %s",
+					       dirs[i], e->d_name, ln, bad, QLA_CONF);
+				}
+			}
+			free(text);
+		}
+		closedir(d);
+	}
+	if (prep_mkpath(p, "%s/proc/cmdline", fab_prep_root) ||
+	    !(text = read_all(p)))
+		return;
+	text[strcspn(text, "\n")] = '\0';
+	for (k = 0; k < (tape ? 2u : 1u); k++) {
+		char words[4096];
+
+		snprintf(words, sizeof(words), "%s", text);
+		if (!option_conflict(words, "qla2xxx.", keys[k], k ? "1" : mode,
+				     bad, sizeof(bad)))
+			continue;
+		fprintf(out, "  warning: the kernel command line sets %s\n", bad);
+		refuse(pl, "the kernel command line sets %s, which conflicts with %s",
+		       bad, QLA_CONF);
+	}
+	free(text);
+}
+
 static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, int n,
 		       const char (*listed)[FAB_WWN_MAX], int n_listed,
 		       enum distro dist, const char *release, char *errbuf,
@@ -936,6 +1038,8 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 			refuse(pl, "qlini_mode would change for %s too, not in fabrics.conf FC or --port, and dual mode can't keep it initiator: this kernel has no per-host qlini_mode",
 			       sib);
 		check_siblings(pl, out, pp, n, listed, n_listed);
+		check_qla_options(pl, out, unlisted ? "dual" : "disabled",
+				  kernel_at_least(release, 6, 19));
 		fprintf(out, "  module options:\n");
 		put_line(pl, out, QLA_CONF, 0, unlisted ?
 			 "options qla2xxx qlini_mode=dual" :
@@ -1159,6 +1263,38 @@ void prep_plan_free(struct prep_plan *pl)
 	}
 }
 
+/*
+ * --apply rebuilds the initrd of the running kernel only. A newer
+ * installed kernel (a /lib/modules/<release> with modules.dep) is what
+ * the next boot most likely starts, with an initrd that lacks the
+ * change: refuse, so the user reboots into it first.
+ */
+static void check_newer_kernel(struct prep_plan *pl)
+{
+	static const char *const dirs[] = { "/lib/modules", "/usr/lib/modules" };
+	char		 p[PATHLEN];
+	DIR		*d;
+	struct dirent	*e;
+	size_t		 i;
+
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		if (prep_mkpath(p, "%s%s", fab_prep_root, dirs[i]) ||
+		    !(d = opendir(p)))
+			continue;
+		while ((e = readdir(d))) {
+			if (e->d_name[0] == '.' ||
+			    strverscmp(e->d_name, pl->release) <= 0 ||
+			    prep_mkpath(p, "%s%s/%s/modules.dep", fab_prep_root,
+					dirs[i], e->d_name) || access(p, F_OK))
+				continue;
+			refuse(pl, "kernel %s is installed and newer than the running %s, and --apply rebuilds only the running kernel's initrd: boot %s, then run fc-prepare again",
+			       e->d_name, pl->release, e->d_name);
+			break;
+		}
+		closedir(d);
+	}
+}
+
 int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 		     const char (*listed)[FAB_WWN_MAX], int n_listed,
 		     struct prep_plan *pl, char **textp, char *errbuf,
@@ -1248,6 +1384,8 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 				fprintf(buf, "note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
 		}
 	}
+	if (!ret && pl->rebuild && pl->apply)
+		check_newer_kernel(pl);
 	if (!ret && (pl->n || pl->rebuild) && dist == DISTRO_UNKNOWN)
 		refuse(pl, "%s: which initrd tool rebuilds the initrd is unknown",
 		       name);

@@ -5276,6 +5276,51 @@ void test_prep_recover_foreign_edit(void)
 	apply_teardown();
 }
 
+/*
+ * qla2xxx options set elsewhere would fight ours; a newer kernel would
+ * boot with an initrd --apply didn't rebuild
+ */
+void test_prep_apply_refused_options(void)
+{
+	char *out;
+
+	apply_fixture(OS_DEBIAN);
+	put_file("etc/modprobe.d/local.conf", "# local\noptions qla2xxx ql2xfwloadbin=2 qlini_mode=enabled\n");
+	expect_refused("/etc/modprobe.d/local.conf line 2 sets qlini_mode=enabled, which conflicts with /etc/modprobe.d/qla2xxx-target.conf");
+	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 0);
+	TEST_CHECK_(strstr(out, "  warning: /etc/modprobe.d/local.conf sets qlini_mode=enabled; it conflicts with the line below\n") != NULL,
+		    "%s", out);
+	free(out);
+	apply_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	put_file("usr/lib/modprobe.d/qla.conf", "options  qla2xxx\tql2xtgt_tape_enable=0\n");
+	expect_refused("/usr/lib/modprobe.d/qla.conf line 1 sets ql2xtgt_tape_enable=0");
+	apply_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	put_file("proc/cmdline", "BOOT_IMAGE=/vmlinuz root=/dev/sda1 qla2xxx.qlini_mode=exclusive quiet\n");
+	expect_refused("the kernel command line sets qla2xxx.qlini_mode=exclusive");
+	apply_teardown();
+
+	/* The same value elsewhere, other modules' options: no conflict */
+	apply_fixture(OS_DEBIAN);
+	put_file("lib/modprobe.d/qla.conf", "options qla2xxx qlini_mode=disabled\noptions qla2xxxx qlini_mode=enabled\n#options qla2xxx qlini_mode=enabled\n");
+	put_file("proc/cmdline", "qla2xxx.qlini_mode=disabled lpfc.qlini_mode=enabled\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(installed());
+	apply_teardown();
+
+	/* A newer kernel installed: boot it first */
+	apply_fixture(OS_DEBIAN);
+	put_file("lib/modules/7.3.10-1-pve/modules.dep", "\n");
+	put_file("lib/modules/7.4.0-old-leftover/.keep", "");
+	put_file("lib/modules/7.2.16-3-pve/modules.dep", "\n");
+	expect_refused("kernel 7.3.10-1-pve is installed and newer than the running " REL);
+	apply_teardown();
+}
+
 /* A disk appears behind host7 after the backups */
 static void add_disk_hook(const char *at)
 {
@@ -5707,6 +5752,7 @@ TEST_LIST = {
 	{ "prep_apply_refused_in_use", test_prep_apply_refused_in_use },
 	{ "prep_apply_refused", test_prep_apply_refused },
 	{ "prep_apply_refused_nvme", test_prep_apply_refused_nvme },
+	{ "prep_apply_refused_options", test_prep_apply_refused_options },
 	{ "prep_apply_revalidate", test_prep_apply_revalidate },
 	{ "prep_apply_rollback", test_prep_apply_rollback },
 	{ "prep_apply_killed", test_prep_apply_killed },
