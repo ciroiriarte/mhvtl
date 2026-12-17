@@ -438,14 +438,17 @@ int fab_fc_prepare(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
  * <fab_prep_root>/var/lib/mhvtl/fc-prepare.txn. Refuses what it can't do
  * safely: a SCSI device, dm map, mount or FC-NVMe controller behind a port
  * it changes (behind an unlisted port only going to dual mode,
- * FAB_PREP_FORCE_DUAL accepts it), an unknown initrd tool. Never touches the running
+ * FAB_PREP_ACK_IN_USE_DUAL accepts it), a changed port whose use is
+ * unknown (port_state not Online, no remote ports) unless its WWPN is in
+ * ack[0..n_ack), an unknown initrd tool. Never touches the running
  * system otherwise. 0 installed (or nothing to install); 1 error, nothing
  * written; 2 refused; 5 rolled back; 6 rollback incomplete, the manual
  * steps printed.
  */
-#define FAB_PREP_FORCE_DUAL	1	/* accept use behind unlisted dual ports */
+#define FAB_PREP_ACK_IN_USE_DUAL 1	/* accept use behind unlisted dual ports */
 int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 			 const char (*listed)[FAB_WWN_MAX], int n_listed,
+			 const char (*ack)[FAB_WWN_MAX], int n_ack,
 			 unsigned flags, char *errbuf, size_t errlen);
 /*
  * fc-prepare --recover: finish an interrupted --apply by its manifest

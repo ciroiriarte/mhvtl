@@ -30,7 +30,10 @@ enum distro { DISTRO_UNKNOWN, DISTRO_DEBIAN, DISTRO_DRACUT };
  */
 struct prep_plan {
 	int		apply;
-	int		force_dual;	/* FAB_PREP_FORCE_DUAL */
+	int		ack_dual;	/* FAB_PREP_ACK_IN_USE_DUAL */
+	/* --ack-dedicated: ports whose unknown use the admin vouches for */
+	const char	(*ack)[FAB_WWN_MAX];
+	int		n_ack;
 	int		n;
 	struct {
 		char	 path[128];	/* as printed: /etc/... */

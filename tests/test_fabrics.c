@@ -4299,6 +4299,8 @@ void test_efct_mixed_qla(void)
 #define MODDEP		"lib/modules/" REL "/modules.dep"
 #define MODDEP_INTREE	"kernel/drivers/scsi/qla2xxx/tcm_qla2xxx.ko: kernel/drivers/scsi/qla2xxx/qla2xxx.ko\nkernel/drivers/scsi/elx/efct.ko: kernel/drivers/target/target_core_mod.ko\n"
 
+static int raw_hosts;	/* prep_fill_hosts() leaves the fake hosts alone */
+
 /* The PCI ID of the fake function under host (fake_fc_host()'s naming) */
 static void prep_pci_id(const char *host, const char *vendor, const char *device)
 {
@@ -4344,7 +4346,27 @@ static void prep_efct(const char *driver, const char *os, const char *moddep)
 static void prep_teardown(void)
 {
 	fab_prep_root[0] = '\0';
+	raw_hosts = 0;
 	qla_teardown();
+}
+
+/*
+ * Unless raw_hosts: each fake fc_host without them gets port_state
+ * Online and one remote port with nothing behind it, so its use is known
+ * (port_unknown()); a test sets either itself to try other states
+ */
+static void prep_fill_hosts(void)
+{
+	char p[1024];
+
+	if (raw_hosts)
+		return;
+	snprintf(p, sizeof(p),
+		 "for h in %s/sys/class/fc_host/host*; do [ -d \"$h\" ] || continue; "
+		 "[ -e $h/port_state ] || echo Online > $h/port_state; "
+		 "ls -d $h/device/rport-* >/dev/null 2>&1 || mkdir $h/device/rport-${h##*host}:0-0; done",
+		 root);
+	TEST_ASSERT(system(p) == 0);
 }
 
 /* fab_fc_prepare() of ports[0..n), all of them listed: its output */
@@ -4355,6 +4377,7 @@ static int prep_run(const char (*ports)[FAB_WWN_MAX], int n, char **text)
 	int	 rc;
 
 	*text = NULL;
+	prep_fill_hosts();
 	fp = open_memstream(text, &len);
 	TEST_ASSERT(fp != NULL);
 	err[0] = '\0';
@@ -4694,6 +4717,8 @@ void test_prep_holders(void)
 
 static const char PORTS_BE[][FAB_WWN_MAX] = { FC_B, FC_E };
 static unsigned apply_flags;
+static char apply_ack[4][FAB_WWN_MAX];	/* --ack-dedicated */
+static int n_apply_ack;
 
 /* root/rel, malloc'd, or NULL when it can't be read */
 static char *slurp_rel(const char *rel)
@@ -4802,6 +4827,7 @@ static void apply_teardown(void)
 	fab_prep_fail_at[0] = fab_prep_txn_id[0] = '\0';
 	fab_prep_hook = NULL;
 	apply_flags = 0;
+	n_apply_ack = 0;
 	prep_teardown();
 }
 
@@ -4830,11 +4856,13 @@ static int apply_ports(const char (*ports)[FAB_WWN_MAX], int n,
 	int	 rc;
 
 	*text = NULL;
+	prep_fill_hosts();
 	fp = open_memstream(text, &len);
 	TEST_ASSERT(fp != NULL);
 	err[0] = '\0';
-	rc = fab_fc_prepare_apply(fp, ports, n, listed, n_listed, apply_flags,
-				  err, sizeof(err));
+	rc = fab_fc_prepare_apply(fp, ports, n, listed, n_listed,
+				  (const char (*)[FAB_WWN_MAX])apply_ack,
+				  n_apply_ack, apply_flags, err, sizeof(err));
 	fclose(fp);
 	return rc;
 }
@@ -4869,6 +4897,7 @@ static int killed_at(const char *at, int recover)
 	pid_t	pid;
 	int	st;
 
+	prep_fill_hosts();
 	fflush(NULL);
 	pid = fork();
 	TEST_ASSERT(pid >= 0);
@@ -4877,7 +4906,7 @@ static int killed_at(const char *at, int recover)
 
 		snprintf(fab_prep_kill_at, sizeof(fab_prep_kill_at), "%s", at);
 		_exit(recover ? fab_fc_prepare_recover(fp, err, sizeof(err)) :
-		      fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, 0, err,
+		      fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, NULL, 0, 0, err,
 					   sizeof(err)));
 	}
 	TEST_ASSERT(waitpid(pid, &st, 0) == pid);
@@ -5078,7 +5107,7 @@ void test_prep_apply_refused_in_use(void)
 	apply_fixture(OS_DEBIAN);
 	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
 	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 0);
-	TEST_CHECK_(strstr(out, "not a target\n    note: port_state Linkdown: what sits behind it may not be listed\n") != NULL,
+	TEST_CHECK_(strstr(out, "not a target\n    note: port_state Linkdown: what sits behind it is unknown\n") != NULL,
 		    "%s", out);
 	free(out);
 	apply_teardown();
@@ -5138,12 +5167,31 @@ void test_prep_apply_refused(void)
 
 	/*
 	 * An unlisted qla2xxx sibling: dual keeps it initiator only with a
-	 * per-host qlini_mode for the port to change
+	 * per-host qlini_mode. Not in dual mode, the attribute is hidden, so
+	 * its absence says nothing: Linux 4.20 and later have it
 	 */
 	apply_fixture(OS_DEBIAN);
 	fake_fc_host("host8", FC_C, "qla2xxx");
 	prep_pci_id("host8", "0x1077\n", "0x2031\n");
-	expect_refused("qlini_mode would change for " FC_C " (host8) too");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
+	free(out);
+	apply_teardown();
+
+	/* Before 4.20, and not in dual mode: unknown, so refused */
+	apply_fixture(OS_DEBIAN);
+	strcpy(fab_kernel_release, "4.19.0-27-amd64");
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	expect_refused("qlini_mode would change for " FC_C " (host8) too, not in fabrics.conf FC or --port, and dual mode can't be shown to keep it initiator: whether kernel 4.19.0-27-amd64 has a per-host qlini_mode is unknown");
+	apply_teardown();
+
+	/* In dual mode a host without the attribute is proof: refused */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "dual\n");
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	expect_refused("qla2xxx runs in dual mode and host7 has no qlini_mode of its own: this kernel has no per-host qlini_mode");
 	apply_teardown();
 
 	apply_fixture(OS_DEBIAN);
@@ -5159,7 +5207,7 @@ void test_prep_apply_refused(void)
 
 	/*
 	 * The unlisted sibling going to dual mode has a disk: refused, unless
-	 * --force-dual, which skips only that check
+	 * --ack-in-use-dual, which skips only that check
 	 */
 	apply_fixture(OS_DEBIAN);
 	fake_fc_host("host8", FC_C, "qla2xxx");
@@ -5168,18 +5216,18 @@ void test_prep_apply_refused(void)
 		 "Supported options: enabled | disabled | dual | exclusive\n"
 		 "Current selection: enabled\n");
 	put_file("sys/devices/pci0000:00/0000:08:00.0/host8/rport-8:0-0/target8:0:0/8:0:0:0/block/sdc/size", "0\n");
-	expect_refused(FC_C " (host8) would change to dual mode, and disk sdc sits behind it; --force-dual accepts that");
-	apply_flags = FAB_PREP_FORCE_DUAL;
+	expect_refused(FC_C " (host8, PCI 0000:08:00.0) would change to dual mode, and disk sdc sits behind it; --ack-in-use-dual accepts that");
+	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
-	TEST_CHECK_(strstr(out, "  --force-dual: " FC_C " (host8) changes to dual mode with disk sdc behind it\n") != NULL,
+	TEST_CHECK_(strstr(out, "  --ack-in-use-dual: " FC_C " (host8, PCI 0000:08:00.0) changes to dual mode with disk sdc behind it\n") != NULL,
 		    "%s", out);
 	free(out);
 	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
 	apply_teardown();
 
-	/* --force-dual never covers a listed port */
+	/* --ack-in-use-dual never covers a listed port */
 	apply_fixture(OS_DEBIAN);
-	apply_flags = FAB_PREP_FORCE_DUAL;
+	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
 	put_file(LUN7 "/block/sdb/size", "0\n");
 	expect_refused(FC_B ": in use behind host7: disk sdb");
 	apply_teardown();
@@ -5193,7 +5241,7 @@ void test_prep_apply_refused(void)
 	prep_pci_id("host8", "0x1077\n", "0x2031\n");
 	put_file("sys/devices/pci0000:00/0000:08:00.0/host8/target8:0:0/8:0:0:0/block/sdc/size", "0\n");
 	TEST_CHECK(apply_ports(PORTS_B, 1, listed, 2, &out) == 2);
-	TEST_CHECK_(strstr(err, FC_C " (host8) would become a target too, and disk sdc sits behind it") != NULL,
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) would become a target too, and disk sdc sits behind it") != NULL,
 		    "%s", err);
 	free(out);
 	TEST_CHECK(untouched() && holds(MANIFEST, NULL));
@@ -5409,13 +5457,14 @@ void test_prep_apply_tool_holds_lock(void)
 
 	apply_fixture(OS_DEBIAN);
 	put_file("initrd.sleep", "2\n");
+	prep_fill_hosts();
 	fflush(NULL);
 	pid = fork();
 	TEST_ASSERT(pid >= 0);
 	if (!pid) {
 		FILE *fp = fopen("/dev/null", "w");
 
-		_exit(fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, 0, err,
+		_exit(fab_fc_prepare_apply(fp, PORTS_BE, 2, PORTS_BE, 2, NULL, 0, 0, err,
 					   sizeof(err)));
 	}
 	snprintf(p, sizeof(p), "%s/initrd.started", root);
@@ -5730,6 +5779,127 @@ void test_prep_apply_commented_rule(void)
 	rules = slurp_rel(RULES);
 	TEST_CHECK_(rules && !strcmp(rules, "# " NEW_RULES NEW_RULES), "%s", rules);
 	free(rules);
+	apply_teardown();
+}
+
+/*
+ * A changed port whose use can't be seen (link not Online, no remote
+ * ports) is refused unless --ack-dedicated names it; the acknowledgement
+ * never covers what is seen in use or what can't be read
+ */
+void test_prep_apply_unknown(void)
+{
+	static const char listed[][FAB_WWN_MAX] = { FC_B, FC_C };
+	char *out;
+
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	expect_refused(FC_B " (host7, PCI 0000:07:00.0): port_state Linkdown, so what sits behind it is unknown; --ack-dedicated " FC_B " accepts it as dedicated to the target");
+	strcpy(apply_ack[0], FC_C);
+	n_apply_ack = 1;
+	expect_refused("--ack-dedicated " FC_B " accepts");
+	strcpy(apply_ack[1], FC_B);
+	n_apply_ack = 2;
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "    note: port_state Linkdown: what sits behind it is unknown\n"
+			   "    --ack-dedicated: " FC_B " (host7, PCI 0000:07:00.0): port_state Linkdown; accepted as dedicated\n") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(installed());
+	apply_teardown();
+
+	/* Online, but no remote port: also unknown; print mode notes it */
+	apply_fixture(OS_DEBIAN);
+	raw_hosts = 1;
+	put_file("sys/class/fc_host/host7/port_state", "Online\n");
+	put_file("sys/class/fc_host/host9/port_state", "Online\n");
+	put_file("sys/devices/pci0000:00/0000:09:00.0/host9/rport-9:0-0/.keep", "");
+	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 0);
+	TEST_CHECK_(strstr(out, "not a target\n    note: no remote ports: what sits behind it is unknown\n") != NULL,
+		    "%s", out);
+	free(out);
+	expect_refused(FC_B " (host7, PCI 0000:07:00.0): no remote ports, so what sits behind it is unknown");
+	strcpy(apply_ack[0], FC_B);
+	n_apply_ack = 1;
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	apply_teardown();
+
+	/* The lpfc function moving to efct, too */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/class/fc_host/host9/port_state", "Linkdown\n");
+	expect_refused(FC_E " (host9, PCI 0000:09:00.0): port_state Linkdown");
+	strcpy(apply_ack[0], FC_E);
+	n_apply_ack = 1;
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	apply_teardown();
+
+	/* Acknowledged, but a disk is seen behind it: still refused */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	put_file(LUN7 "/block/sdb/size", "0\n");
+	strcpy(apply_ack[0], FC_B);
+	n_apply_ack = 1;
+	expect_refused(FC_B ": in use behind host7: disk sdb");
+	apply_teardown();
+
+	/* Acknowledged, but its state can't be read: discovery is incomplete */
+	apply_fixture(OS_DEBIAN);
+	raw_hosts = 1;
+	strcpy(apply_ack[0], FC_B);
+	strcpy(apply_ack[1], FC_E);
+	n_apply_ack = 2;
+	expect_refused(FC_E ": cannot read ");
+	TEST_CHECK_(strstr(err, "sys/class/fc_host/host9/port_state, so what uses it is unknown") != NULL,
+		    "%s", err);
+	apply_teardown();
+
+	/* An unlisted sibling going to dual mode with unknown use */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/class/fc_host/host8/port_state", "Linkdown\n");
+	expect_refused(FC_C " (host8, PCI 0000:08:00.0) would change to dual mode: port_state Linkdown, so what sits behind it is unknown; --ack-in-use-dual accepts that");
+	strcpy(apply_ack[0], FC_C);
+	n_apply_ack = 1;
+	expect_refused("--ack-in-use-dual accepts that");
+	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  --ack-in-use-dual: " FC_C " (host8, PCI 0000:08:00.0) changes to dual mode: port_state Linkdown, so what sits behind it is unknown\n") != NULL,
+		    "%s", out);
+	free(out);
+	apply_teardown();
+
+	/* --ack-in-use-dual doesn't cover an unreadable sibling */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	raw_hosts = 1;
+	put_file("sys/class/fc_host/host7/port_state", "Online\n");
+	put_file("sys/class/fc_host/host9/port_state", "Online\n");
+	put_file("sys/devices/pci0000:00/0000:07:00.0/host7/rport-7:0-0/.keep", "");
+	put_file("sys/devices/pci0000:00/0000:09:00.0/host9/rport-9:0-0/.keep", "");
+	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
+	expect_refused(FC_C ": cannot read ");
+	apply_teardown();
+
+	/* A listed sibling left out by --port: --ack-dedicated, not dual's */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/class/fc_host/host8/port_state", "Linkdown\n");
+	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
+	TEST_CHECK(apply_ports(PORTS_B, 1, listed, 2, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) would become a target too: port_state Linkdown, so what sits behind it is unknown; --ack-dedicated " FC_C) != NULL,
+		    "%s", err);
+	free(out);
+	strcpy(apply_ack[0], FC_C);
+	n_apply_ack = 1;
+	TEST_CHECK_(apply_ports(PORTS_B, 1, listed, 2, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  --ack-dedicated: " FC_C " (host8, PCI 0000:08:00.0): port_state Linkdown; accepted as dedicated\n") != NULL,
+		    "%s", out);
+	free(out);
 	apply_teardown();
 }
 
@@ -6165,6 +6335,7 @@ TEST_LIST = {
 	{ "prep_apply_refused", test_prep_apply_refused },
 	{ "prep_apply_refused_nvme", test_prep_apply_refused_nvme },
 	{ "prep_apply_refused_options", test_prep_apply_refused_options },
+	{ "prep_apply_unknown", test_prep_apply_unknown },
 	{ "prep_apply_revalidate", test_prep_apply_revalidate },
 	{ "prep_apply_rollback", test_prep_apply_rollback },
 	{ "prep_apply_killed", test_prep_apply_killed },

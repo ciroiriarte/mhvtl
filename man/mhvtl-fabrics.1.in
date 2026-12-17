@@ -8,7 +8,7 @@ mhvtl-fabrics \- export mhvtl devices to remote initiators over iSCSI
 \fBcheck\fR|\fBapply\fR|\fBremove\fR|\fBstatus\fR|\fBadopt\fR \fIwwpn\fR
 .br
 .B mhvtl-fabrics
-[\fB\-c\fR \fIfabrics.conf\fR] [\fB\-\-apply\fR [\fB\-\-force\-dual\fR]] [\fB\-\-port\fR \fIwwpn\fR]...
+[\fB\-c\fR \fIfabrics.conf\fR] [\fB\-\-apply\fR [\fB\-\-ack\-dedicated\fR \fIwwpn\fR]... [\fB\-\-ack\-in\-use\-dual\fR]] [\fB\-\-port\fR \fIwwpn\fR]...
 \fBfc-prepare\fR
 .br
 .B mhvtl-fabrics \-\-recover fc-prepare
@@ -92,8 +92,10 @@ away (\fBin use\fR): every SCSI device behind its SCSI host and remote
 ports (disks and partitions, tapes, changers, any other), the dm maps,
 LVM volumes and mounts on them, and the FC-NVMe controllers whose
 \fBhost_traddr\fR names the port, with their namespaces. A port whose
-\fBport_state\fR is not \fBOnline\fR gets a note: what sits behind it
-may not be listed. Then the commands:
+\fBport_state\fR is not \fBOnline\fR, or that has no remote port, gets
+a note that what sits behind it is unknown: the FC transport removes a
+remote port and its devices from sysfs once \fBdev_loss_tmo\fR expires,
+and they come back with the link. Then the commands:
 .RS
 .IP \(bu 2
 \fBqla2xxx\fR: the \fBmodprobe.d\fR(5) line, \fBqlini_mode=disabled\fR
@@ -144,11 +146,18 @@ install\fR. It refuses (exit 2, nothing written) when anything \fBin
 use\fR sits behind a port it changes: a listed port, a \fBqla2xxx\fR
 port of the \fBFC\fR record that \fBqlini_mode=disabled\fR changes
 although \fB\-\-port\fR left it out, an unlisted \fBqla2xxx\fR port
-that \fBqlini_mode=dual\fR changes (unless \fB\-\-force\-dual\fR), or
-an \fBlpfc\fR function the udev rule moves to \fBefct\fR; when a
-directory of that chain, or of \fI/sys/class/nvme\fR, can't be read;
-when an unlisted \fBqla2xxx\fR port must stay initiator but the kernel
-has no per-host \fBqlini_mode\fR; when a \fI*.conf\fR of
+that \fBqlini_mode=dual\fR changes (unless \fB\-\-ack\-in\-use\-dual\fR), or
+an \fBlpfc\fR function the udev rule moves to \fBefct\fR; when what
+sits behind such a port is unknown (see above), unless
+\fB\-\-ack\-dedicated\fR names it (\fB\-\-ack\-in\-use\-dual\fR for
+an unlisted port going to dual mode); when a directory of that chain, its
+\fBport_state\fR, or \fI/sys/class/nvme\fR can't be read, which no
+acknowledgement covers; when an unlisted \fBqla2xxx\fR port must stay
+initiator but the kernel can't be shown to have a per-host
+\fBqlini_mode\fR: the attribute came with Linux 4.20 and is visible only
+while \fBqla2xxx\fR runs in dual mode, so in dual mode a host without it
+proves the kernel lacks it, otherwise a kernel before 4.20 leaves it
+unknown; when a \fI*.conf\fR of
 \fI/etc/modprobe.d\fR, \fI/run/modprobe.d\fR,
 \fI/usr/local/lib/modprobe.d\fR, \fI/usr/lib/modprobe.d\fR or
 \fI/lib/modprobe.d\fR, or the kernel command line
@@ -248,11 +257,22 @@ record, repeatable, up to 16.
 .B \-\-apply
 For \fBfc-prepare\fR: write the files and rebuild the initrd.
 .TP
-.B \-\-force\-dual
-For \fBfc-prepare \-\-apply\fR: accept what is \fBin use\fR behind
-unlisted \fBqla2xxx\fR ports that \fBqlini_mode=dual\fR changes; they
-stay initiators, but the adapter now also reserves resources for target
-mode. It skips only that check, never the one for listed ports.
+.BI \-\-ack\-dedicated " wwpn"
+For \fBfc-prepare \-\-apply\fR: the port \fIwwpn\fR, which the plan
+makes a target, is dedicated to it although what sits behind it can't
+be seen (link not \fBOnline\fR, no remote port). Repeatable. The output
+names it with its SCSI host and PCI function. It never accepts what is
+seen in use, a port whose state can't be read, conflicting options or
+an unknown per-host \fBqlini_mode\fR.
+.TP
+.B \-\-ack\-in\-use\-dual
+For \fBfc-prepare \-\-apply\fR: accept what is \fBin use\fR, or
+unknown, behind unlisted \fBqla2xxx\fR ports that \fBqlini_mode=dual\fR
+changes; they stay initiators, but the adapter now also reserves
+resources for target mode. The output names each such port, its PCI
+function and what is behind it. It skips only that check, never the ones
+for listed ports, incomplete discovery, the per-host \fBqlini_mode\fR or
+conflicting options.
 .TP
 .B \-\-recover
 For \fBfc-prepare\fR: roll back the transaction an interrupted

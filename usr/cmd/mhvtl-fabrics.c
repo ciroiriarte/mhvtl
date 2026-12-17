@@ -37,7 +37,8 @@ static void usage(const char *prog)
 		"Usage: %s [-c fabrics.conf] [-d device.conf] [-w seconds] [-f]\n"
 		"          [--fence-timeout seconds] [--force-clear wwpn acl]\n"
 		"          check|apply|remove|status|adopt wwpn|\n"
-		"          fc-prepare [--apply [--force-dual]] [--port wwpn]...|\n"
+		"          fc-prepare [--apply [--ack-dedicated wwpn]...\n"
+		"                     [--ack-in-use-dual]] [--port wwpn]...|\n"
 		"          fc-prepare --recover\n"
 		"  -c FILE  fabric configuration (default " MHVTL_CONFIG_PATH "/fabrics.conf)\n"
 		"  -d FILE  device configuration (default " MHVTL_CONFIG_PATH "/device.conf)\n"
@@ -55,9 +56,13 @@ static void usage(const char *prog)
 		"           fc-prepare: this port instead of the FC record's,\n"
 		"           repeatable\n"
 		"  --apply  fc-prepare: write the files and rebuild the initrd\n"
-		"  --force-dual\n"
-		"           fc-prepare --apply: accept storage behind unlisted\n"
-		"           qla2xxx ports going to dual mode\n"
+		"  --ack-dedicated WWPN\n"
+		"           fc-prepare --apply: this changed port's use is unknown\n"
+		"           (link down, no remote ports); accept it as dedicated,\n"
+		"           repeatable\n"
+		"  --ack-in-use-dual\n"
+		"           fc-prepare --apply: accept what is behind unlisted\n"
+		"           qla2xxx ports that stay initiators under dual mode\n"
 		"  --recover\n"
 		"           fc-prepare: roll back an interrupted --apply\n",
 		prog);
@@ -289,7 +294,7 @@ static int lock_state(void)
  */
 static int fc_prepare(const char *conf_path, struct fab_conf *conf,
 		      const char (*ports)[FAB_WWN_MAX], int n_ports, int apply,
-		      unsigned flags)
+		      const char (*ack)[FAB_WWN_MAX], int n_ack, unsigned flags)
 {
 	char	(*listed)[FAB_WWN_MAX];
 	char	 err[512] = "";
@@ -327,7 +332,7 @@ static int fc_prepare(const char *conf_path, struct fab_conf *conf,
 				(const char (*)[FAB_WWN_MAX])conf->fc_ports,
 				n_ports ? n_ports : conf->n_fc_ports,
 				(const char (*)[FAB_WWN_MAX])listed, n_listed,
-				flags, err, sizeof(err));
+				ack, n_ack, flags, err, sizeof(err));
 	else
 		ret = fab_fc_prepare(stdout, n_ports ? ports :
 				(const char (*)[FAB_WWN_MAX])conf->fc_ports,
@@ -359,14 +364,17 @@ int main(int argc, char *argv[])
 	int		 opt, n, ret = 0, lock = -1, nargs = 1, n_ports = 0;
 	int		 apply = 0, recover = 0;
 	unsigned	 prep_flags = 0;
+	int		 n_ack = 0;
 	char		 ports[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
+	char		 ack[FAB_MAX_FC_PORTS][FAB_WWN_MAX];
 	static const struct option longopts[] = {
 		{ "fence-timeout", required_argument, NULL, 'T' },
 		{ "force-clear", required_argument, NULL, 'C' },
 		{ "port", required_argument, NULL, 'P' },
 		{ "apply", no_argument, NULL, 'A' },
 		{ "recover", no_argument, NULL, 'R' },
-		{ "force-dual", no_argument, NULL, 'D' },
+		{ "ack-in-use-dual", no_argument, NULL, 'D' },
+		{ "ack-dedicated", required_argument, NULL, 'K' },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -414,7 +422,16 @@ int main(int argc, char *argv[])
 			recover = 1;
 			break;
 		case 'D':
-			prep_flags |= FAB_PREP_FORCE_DUAL;
+			prep_flags |= FAB_PREP_ACK_IN_USE_DUAL;
+			break;
+		case 'K':
+			if (n_ack == FAB_MAX_FC_PORTS ||
+			    fab_fc_wwn(optarg, ack[n_ack])) {
+				fprintf(stderr, "--ack-dedicated takes a port WWPN, at most %d times\n",
+					FAB_MAX_FC_PORTS);
+				return 1;
+			}
+			n_ack++;
 			break;
 		case 'c':
 			snprintf(conf_path, sizeof(conf_path), "%s", optarg);
@@ -449,7 +466,7 @@ int main(int argc, char *argv[])
 	}
 	cmd = argv[optind];
 	if (((n_ports || apply || recover) && strcmp(cmd, "fc-prepare")) ||
-	    (recover && (apply || n_ports)) || (prep_flags && !apply)) {
+	    (recover && (apply || n_ports)) || ((prep_flags || n_ack) && !apply)) {
 		usage(argv[0]);
 		return 1;
 	}
@@ -555,7 +572,7 @@ int main(int argc, char *argv[])
 	} else if (!strcmp(cmd, "fc-prepare")) {
 		ret = fc_prepare(conf_path, conf,
 				 (const char (*)[FAB_WWN_MAX])ports, n_ports, apply,
-				 prep_flags);
+				 (const char (*)[FAB_WWN_MAX])ack, n_ack, prep_flags);
 	} else if (!strcmp(cmd, "status")) {
 		if (load(conf_path, dev_path, conf, 1))
 			ret = 1;

@@ -1308,7 +1308,9 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 	/* The same ports, the same steps, the same files as when planned */
 	memset(&pl2, 0, sizeof(pl2));
 	pl2.apply = 1;
-	pl2.force_dual = pl->force_dual;
+	pl2.ack_dual = pl->ack_dual;
+	pl2.ack = pl->ack;
+	pl2.n_ack = pl->n_ack;
 	rc = prep_text(ports, n, listed, n_listed, &pl2, &text2, errbuf, errlen);
 	fp2 = rc ? NULL : fingerprint(text2, &pl2);
 	free(text2);
@@ -1403,6 +1405,7 @@ void prep_txn_warn(FILE *out)
 
 int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 			 const char (*listed)[FAB_WWN_MAX], int n_listed,
+			 const char (*ack)[FAB_WWN_MAX], int n_ack,
 			 unsigned flags, char *errbuf, size_t errlen)
 {
 	struct prep_plan	 pl;
@@ -1420,7 +1423,9 @@ int fab_fc_prepare_apply(FILE *out, const char (*ports)[FAB_WWN_MAX], int n,
 	errbuf[0] = '\0';
 	memset(&pl, 0, sizeof(pl));
 	pl.apply = 1;
-	pl.force_dual = !!(flags & FAB_PREP_FORCE_DUAL);
+	pl.ack_dual = !!(flags & FAB_PREP_ACK_IN_USE_DUAL);
+	pl.ack = ack;
+	pl.n_ack = n_ack;
 	t = calloc(1, sizeof(*t));
 	if (!t)
 		return 1;

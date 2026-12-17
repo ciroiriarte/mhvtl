@@ -48,6 +48,7 @@ struct uses {
 	int	n;
 	char	line[MAX_USES][USE_LEN];
 	char	err[USE_LEN];		/* the first path that couldn't be read */
+	int	rports;			/* remote ports seen */
 };
 
 
@@ -386,6 +387,7 @@ static void use_host(struct uses *u, const char *hostdir)
 		if (strncmp(e->d_name, "rport-", 6) ||
 		    prep_mkpath(p, "%s/%s", hostdir, e->d_name))
 			continue;
+		u->rports++;
 		if (!(r = opendir(p))) {
 			use_err(u, p);
 			continue;
@@ -718,12 +720,53 @@ static int is_listed(const char *wwn, const char (*listed)[FAB_WWN_MAX],
 	return 0;
 }
 
+/*
+ * Whether what sits behind pp is known: 1 unknown, 0 known, -1 the state
+ * can't be read; why says which. A port whose link is not Online, or
+ * that sees no remote port, may have devices behind it that are gone
+ * from sysfs for now: the FC transport removes a remote port and its
+ * SCSI devices once dev_loss_tmo expires
+ * (https://docs.kernel.org/scsi/scsi_fc_transport.html), and they come
+ * back with the link.
+ */
+static int port_unknown(const struct prep_port *pp, const struct uses *u,
+			char *why, size_t len)
+{
+	char p[PATHLEN], v[64];
+
+	if (prep_mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root,
+			pp->host) || fab_read(p, v, sizeof(v))) {
+		snprintf(why, len, "cannot read %.200s", p);
+		return -1;
+	}
+	if (strcmp(v, "Online")) {
+		snprintf(why, len, "port_state %s", v);
+		return 1;
+	}
+	if (!u->rports) {
+		snprintf(why, len, "no remote ports");
+		return 1;
+	}
+	return 0;
+}
+
+static int acked(const struct prep_plan *pl, const char *wwn)
+{
+	return pl && is_listed(wwn, pl->ack, pl->n_ack);
+}
+
+/*
+ * The port, what is in use behind it, and a note when that is unknown.
+ * changes: the plan changes the port's role, so --apply refuses when
+ * something is in use behind it, when discovery is incomplete, and when
+ * its use is unknown and --ack-dedicated doesn't name it.
+ */
 static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *pp,
-		       const char *state)
+		       const char *state, int changes)
 {
 	struct uses	*u = calloc(1, sizeof(*u));
-	char		 p[PATHLEN], v[64];
-	int		 i;
+	char		 why[256];
+	int		 i, unknown;
 
 	fprintf(out, "  %s %s %s %s %s: %s\n", pp->wwn, pp->host, pp->pci,
 		pp->id, pp->driver, state);
@@ -734,12 +777,9 @@ static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *
 	use_port(u, pp);
 	for (i = 0; i < u->n; i++)
 		fprintf(out, "    in use: %s\n", u->line[i]);
-	/* Remote ports of a port that is not Online may be gone from sysfs */
-	if (!prep_mkpath(p, "%s/class/fc_host/%s/port_state", sysfs_root,
-			 pp->host) && !fab_read(p, v, sizeof(v)) &&
-	    strcmp(v, "Online"))
-		fprintf(out, "    note: port_state %s: what sits behind it may not be listed\n",
-			v);
+	unknown = port_unknown(pp, u, why, sizeof(why));
+	if (unknown)
+		fprintf(out, "    note: %s: what sits behind it is unknown\n", why);
 	if (u->err[0]) {
 		refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 		       pp->wwn, u->err);
@@ -748,11 +788,46 @@ static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *
 
 		use_list(u, list, sizeof(list));
 		refuse(pl, "%s: in use behind %s: %s", pp->wwn, pp->host, list);
+	} else if (changes && unknown < 0) {
+		refuse(pl, "%s: %s, so what uses it is unknown", pp->wwn, why);
+	} else if (changes && unknown && !acked(pl, pp->wwn)) {
+		refuse(pl, "%s (%s, PCI %s): %s, so what sits behind it is unknown; --ack-dedicated %s accepts it as dedicated to the target",
+		       pp->wwn, pp->host, pp->pci, why, pp->wwn);
+	} else if (changes && unknown && pl && pl->apply) {
+		fprintf(out, "    --ack-dedicated: %s (%s, PCI %s): %s; accepted as dedicated\n",
+			pp->wwn, pp->host, pp->pci, why);
 	}
 	free(u);
 }
 
 /* ---- qla2xxx ---- */
+
+/*
+ * Whether qla2xxx can set a port's own mode (per-host qlini_mode): 1 yes,
+ * 0 no, -1 unknown, why in why. The attribute came with 0645cb8350cd
+ * ("scsi: qla2xxx: Add mode control for each physical port", Linux 4.20,
+ * https://git.kernel.org/torvalds/c/0645cb8350cd) and is visible only
+ * while the module runs in dual mode (qla_host_attr_is_visible(),
+ * https://github.com/torvalds/linux/blob/master/drivers/scsi/qla2xxx/qla_attr.c),
+ * so its absence proves nothing in another mode. In dual mode, a host
+ * without it is a kernel without it; otherwise the version decides.
+ */
+static int qla_host_mode_cap(const char *mode, const char *nohost,
+			     const char *release, char *why, size_t len)
+{
+	if (!strcmp(mode, "dual")) {
+		if (!nohost[0])
+			return 1;
+		snprintf(why, len, "qla2xxx runs in dual mode and %s has no qlini_mode of its own: this kernel has no per-host qlini_mode",
+			 nohost);
+		return 0;
+	}
+	if (kernel_at_least(release, 4, 20))
+		return 1;
+	snprintf(why, len, "whether kernel %s has a per-host qlini_mode is unknown: it came in Linux 4.20 and shows only while qla2xxx runs in dual mode, which it doesn't (qlini_mode=%s)",
+		 release, mode);
+	return -1;
+}
 
 
 /*
@@ -803,8 +878,10 @@ static int unlisted_qla(const char (*listed)[FAB_WWN_MAX], int n_listed,
  * A module-wide qlini_mode changes every qla2xxx port, also those not in
  * pp: listed ones (fabrics.conf FC ports left out by --port) become
  * targets, unlisted ones go to dual mode. --apply refuses when one can't
- * be discovered or has something behind it; for an unlisted one in dual
- * mode, --force-dual accepts that.
+ * be discovered, has something behind it, or its use is unknown. For a
+ * listed one, --ack-dedicated accepts unknown use; for an unlisted one in
+ * dual mode, which stays initiator, --ack-in-use-dual accepts known or
+ * unknown use. Neither covers incomplete discovery.
  */
 static void check_siblings(struct prep_plan *pl, FILE *out,
 			   const struct prep_port *pp, int n,
@@ -816,7 +893,8 @@ static void check_siblings(struct prep_plan *pl, FILE *out,
 	struct prep_port q;
 	struct uses	*u;
 	ssize_t		 k;
-	int		 i;
+	int		 i, unknown, mine;
+	char		 why[256];
 
 	if (!pl || !pl->apply)
 		return;
@@ -852,18 +930,34 @@ static void check_siblings(struct prep_plan *pl, FILE *out,
 		}
 		use_port(u, &q);
 		use_list(u, list, sizeof(list));
+		unknown = port_unknown(&q, u, why, sizeof(why));
+		mine = is_listed(q.wwn, listed, n_listed);
 		if (u->err[0])
 			refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 			       q.wwn, u->err);
-		else if (u->n && is_listed(q.wwn, listed, n_listed))
-			refuse(pl, "%s (%s) would become a target too, and %s sits behind it",
-			       q.wwn, q.host, list);
-		else if (u->n && !pl->force_dual)
-			refuse(pl, "%s (%s) would change to dual mode, and %s sits behind it; --force-dual accepts that",
-			       q.wwn, q.host, list);
+		else if (unknown < 0)
+			refuse(pl, "%s: %s, so what uses it is unknown", q.wwn, why);
+		else if (u->n && mine)
+			refuse(pl, "%s (%s, PCI %s) would become a target too, and %s sits behind it",
+			       q.wwn, q.host, q.pci, list);
+		else if (unknown && mine && !acked(pl, q.wwn))
+			refuse(pl, "%s (%s, PCI %s) would become a target too: %s, so what sits behind it is unknown; --ack-dedicated %s accepts it as dedicated to the target",
+			       q.wwn, q.host, q.pci, why, q.wwn);
+		else if (unknown && mine)
+			fprintf(out, "  --ack-dedicated: %s (%s, PCI %s): %s; accepted as dedicated\n",
+				q.wwn, q.host, q.pci, why);
+		else if (u->n && !pl->ack_dual)
+			refuse(pl, "%s (%s, PCI %s) would change to dual mode, and %s sits behind it; --ack-in-use-dual accepts that",
+			       q.wwn, q.host, q.pci, list);
+		else if (unknown && !pl->ack_dual)
+			refuse(pl, "%s (%s, PCI %s) would change to dual mode: %s, so what sits behind it is unknown; --ack-in-use-dual accepts that",
+			       q.wwn, q.host, q.pci, why);
 		else if (u->n)
-			fprintf(out, "  --force-dual: %s (%s) changes to dual mode with %s behind it\n",
-				q.wwn, q.host, list);
+			fprintf(out, "  --ack-in-use-dual: %s (%s, PCI %s) changes to dual mode with %s behind it\n",
+				q.wwn, q.host, q.pci, list);
+		else if (unknown)
+			fprintf(out, "  --ack-in-use-dual: %s (%s, PCI %s) changes to dual mode: %s, so what sits behind it is unknown\n",
+				q.wwn, q.host, q.pci, why);
 		free(u);
 	}
 	closedir(d);
@@ -977,8 +1071,9 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 		       size_t errlen)
 {
 	char	mode[32], hmode[32], p[PATHLEN], reason[512], sib[512];
+	char	nohost[64] = "";
 	int	rc;
-	int	i, any = 0, need = 0, host_only = 1, unlisted, no_hmode = 0;
+	int	i, any = 0, need = 0, host_only = 1, unlisted;
 	int	ready[FAB_MAX_FC_PORTS * 2];
 
 	for (i = 0; i < n; i++)
@@ -1012,13 +1107,13 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 		else
 			snprintf(state, sizeof(state), "qlini_mode=%s, %s",
 				 mode, ready[i] ? "ready" : "not a target");
-		print_port(pl, out, &pp[i], state);
+		print_port(pl, out, &pp[i], state, !ready[i]);
 		if (!ready[i]) {
 			need = 1;
 			if (strcmp(mode, "dual") || !hmode[0])
 				host_only = 0;
-			if (!hmode[0])
-				no_hmode = 1;
+			if (!hmode[0] && !nohost[0])
+				snprintf(nohost, sizeof(nohost), "%s", pp[i].host);
 		}
 	}
 	if (need && host_only) {
@@ -1034,9 +1129,10 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 		if (unlisted < 0)
 			return -1;
 		/* Dual keeps sib initiator only if a port's own mode can differ */
-		if (unlisted && no_hmode)
-			refuse(pl, "qlini_mode would change for %s too, not in fabrics.conf FC or --port, and dual mode can't keep it initiator: this kernel has no per-host qlini_mode",
-			       sib);
+		if (unlisted && qla_host_mode_cap(mode, nohost, release, reason,
+						  sizeof(reason)) <= 0)
+			refuse(pl, "qlini_mode would change for %s too, not in fabrics.conf FC or --port, and dual mode can't be shown to keep it initiator: %s",
+			       sib, reason);
 		check_siblings(pl, out, pp, n, listed, n_listed);
 		check_qla_options(pl, out, unlisted ? "dual" : "disabled",
 				  kernel_at_least(release, 6, 19));
@@ -1172,9 +1268,9 @@ static void prepare_efct(struct prep_plan *pl, FILE *out, struct prep_port *pp, 
 	fprintf(out, "efct (experimental):\n");
 	for (i = 0; i < n; i++) {
 		if (!strcmp(pp[i].driver, "efct"))
-			print_port(pl, out, &pp[i], "ready");
+			print_port(pl, out, &pp[i], "ready", 0);
 		else if (is_mover(&pp[i]))
-			print_port(pl, out, &pp[i], "not a target, move it to efct");
+			print_port(pl, out, &pp[i], "not a target, move it to efct", 1);
 	}
 	rc = module_path(release, "efct", path, sizeof(path));
 	if (rc > 0)
@@ -1379,7 +1475,7 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 				continue;
 			print_port(pl, buf, &pp[i], !strcmp(pp[i].driver, "lpfc") ?
 				   "efct takes only LPe31000/LPe32000 (" EFCT_OVERRIDE_ID ") functions" :
-				   "not a driver mhvtl-fabrics exports");
+				   "not a driver mhvtl-fabrics exports", 0);
 			refuse(pl, "%s: no FC target driver takes it (driver %s, PCI ID %s)",
 			       pp[i].wwn, pp[i].driver, pp[i].id);
 		}
