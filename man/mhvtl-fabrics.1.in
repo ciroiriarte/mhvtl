@@ -12,6 +12,9 @@ mhvtl-fabrics \- export mhvtl devices to remote initiators over iSCSI
 \fBfc-prepare\fR
 .br
 .B mhvtl-fabrics \-\-recover fc-prepare
+.br
+.B mhvtl-fabrics
+[\fB\-w\fR \fIseconds\fR] \fBfc-target-mode\fR
 .SH DESCRIPTION
 With the TCMU backend, \fBmhvtl_tcmu_handler\fR creates a LIO user backstore
 for every library and drive (\fBcore/user_0/lib\fIID\fR and
@@ -98,13 +101,24 @@ remote port and its devices from sysfs once \fBdev_loss_tmo\fR expires,
 and they come back with the link. Then the commands:
 .RS
 .IP \(bu 2
-\fBqla2xxx\fR: the \fBmodprobe.d\fR(5) line, \fBqlini_mode=disabled\fR
-when every \fBqla2xxx\fR port of the host is in the \fBFC\fR record or
-\fB\-\-port\fR, else \fBqlini_mode=dual\fR and the per-host
-\fBqlini_mode\fR write for each target port (a host already in dual mode
-needs only that write); \fBql2xtgt_tape_enable=1\fR on Linux 6.19 and
-later; the initrd rebuild; and \fBmodprobe tcm_qla2xxx\fR when it is not
-loaded.
+\fBqla2xxx\fR: always \fBqlini_mode=dual\fR in
+\fI/etc/modprobe.d/qla2xxx-target.conf\fR, so every \fBqla2xxx\fR port
+not named stays initiator, also one added later, with
+\fBql2xtgt_tape_enable=1\fR on Linux 6.19 and later; the WWPNs of the
+named \fBqla2xxx\fR ports in \fI/etc/mhvtl/fc-target-ports\fR, which
+\fBfc-target-mode\fR reads at boot; and
+\fI/etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf\fR,
+whose \fBWants=\fR pulls in \fBmhvtl-fc-target-mode.service\fR. Each
+file already holding those bytes is reported as already set. Then the
+initrd rebuild when the options change or the module does not run in
+dual mode yet, and the reboot; on a host in dual mode with the files
+set, \fBmhvtl-fabrics fc-target-mode\fR instead, for a port that is
+not a target yet (it resets each port it changes); and \fBmodprobe
+tcm_qla2xxx\fR when it is not loaded. A port's own \fBqlini_mode\fR
+exists only in dual mode, since Linux 4.20, so \fB\-\-apply\fR
+refuses on a kernel without it: below 4.20 while the module is not in
+dual mode, or with a host lacking it in dual mode. There is no
+module-wide \fBqlini_mode=disabled\fR fallback.
 .IP \(bu
 \fBefct\fR: for a port of an \fBlpfc\fR function with PCI ID
 \fB10df:e300\fR, the \fBudev\fR(7) rule of
@@ -137,27 +151,30 @@ lines write, with the same bytes (a newline is added first to a file
 whose last line lacks one), and rebuilds the initrd of the running kernel
 (\fBupdate-initramfs \-u \-k\fR \fIrelease\fR, or \fBdracut \-f\fR
 \fIimage release\fR; run directly, without a shell). It runs nothing
-else: the per-host \fBqlini_mode\fR writes, \fBmodprobe\fR and the
-commands that move a port to \fBefct\fR stay for the user, or the reboot.
+else: \fBfc-target-mode\fR, \fBmodprobe\fR and the commands that
+move a port to \fBefct\fR stay for the user, or the reboot. The only
+directory it creates is \fI/etc/systemd/system/sysinit.target.d\fR,
+recorded so that the undo removes it again.
 A file whose content would not change is left alone; with nothing to
 write and no rebuild, or when the last transaction already rebuilt the
 current initrd for the same file contents, it says \fBnothing to
 install\fR. It refuses (exit 2, nothing written) when anything \fBin
-use\fR sits behind a port it changes: a listed port, a \fBqla2xxx\fR
-port of the \fBFC\fR record that \fBqlini_mode=disabled\fR changes
-although \fB\-\-port\fR left it out, an unlisted \fBqla2xxx\fR port
-that \fBqlini_mode=dual\fR changes (unless \fB\-\-ack\-in\-use\-dual\fR), or
-an \fBlpfc\fR function the udev rule moves to \fBefct\fR; when what
-sits behind such a port is unknown (see above), unless
-\fB\-\-ack\-dedicated\fR names it (\fB\-\-ack\-in\-use\-dual\fR for
-an unlisted port going to dual mode); when a directory of that chain, its
-\fBport_state\fR, or \fI/sys/class/nvme\fR can't be read, which no
-acknowledgement covers; when an unlisted \fBqla2xxx\fR port must stay
-initiator but the kernel can't be shown to have a per-host
-\fBqlini_mode\fR: the attribute came with Linux 4.20 and is visible only
-while \fBqla2xxx\fR runs in dual mode, so in dual mode a host without it
-proves the kernel lacks it, otherwise a kernel before 4.20 leaves it
-unknown; when a \fI*.conf\fR of
+use\fR sits behind a port it changes: a named port, a \fBqla2xxx\fR
+port not named that goes to dual mode with the module (unless
+\fB\-\-ack\-in\-use\-dual\fR; a port of the \fBFC\fR record that
+\fB\-\-port\fR left out counts as not named), or an \fBlpfc\fR
+function the udev rule moves to \fBefct\fR; when what sits behind such
+a port is unknown (see above), unless \fB\-\-ack\-dedicated\fR names it
+(\fB\-\-ack\-in\-use\-dual\fR for a port going to dual mode); when a
+directory of that chain, its \fBport_state\fR, or \fI/sys/class/nvme\fR
+can't be read, which no acknowledgement covers; when a \fBqla2xxx\fR
+port not named is a target now (module-wide \fBdisabled\fR, its own
+\fBqlini_mode\fR \fBdisabled\fR, or in \fI/etc/mhvtl/fc-target-ports\fR)
+and would become an initiator: name it with \fB\-\-port\fR too; when
+the kernel can't be shown to have a per-host \fBqlini_mode\fR (see
+above); when \fBmhvtl-fc-target-mode.service\fR is not installed in
+\fI/usr/lib/systemd/system\fR or \fI/lib/systemd/system\fR; when a
+\fI*.conf\fR of
 \fI/etc/modprobe.d\fR, \fI/run/modprobe.d\fR,
 \fI/usr/local/lib/modprobe.d\fR, \fI/usr/lib/modprobe.d\fR or
 \fI/lib/modprobe.d\fR, or the kernel command line
@@ -173,6 +190,25 @@ or for dracut \fI/boot/initramfs-release.img\fR or
 leaves the result unclear; and while an earlier transaction is
 unfinished. See \fBFC-PREPARE TRANSACTION\fR for the steps, the undo and
 \fB\-\-recover\fR.
+.TP
+.B fc-target-mode
+Make the \fBqla2xxx\fR ports of \fI/etc/mhvtl/fc-target-ports\fR
+targets; \fBmhvtl-fc-target-mode.service\fR runs it once per boot,
+before \fBmhvtl-fabrics.service\fR. Only \fBfc-prepare \-\-apply\fR
+writes that file, so a port changes role only through it, never through
+\fBfabrics.conf\fR(5) or \fBapply\fR. It waits, up to \fB\-w\fR seconds
+(default 60), until \fBqla2xxx\fR is loaded, every \fBqla2xxx\fR
+fc_host has a non-zero \fBport_name\fR (the driver adds the SCSI host
+before it sets the name) and every listed WWPN has one. It needs the
+module in dual mode. For each listed port it reads
+\fI/sys/class/scsi_host/host\fIN\fI/qlini_mode\fR: already
+\fBdisabled\fR is left alone; otherwise it writes \fBdisabled\fR,
+reads it back, and waits as long for \fBport_state\fR \fBOnline\fR,
+logging the result: the write resets the port's adapter. Hosts not
+listed are never touched. A listed port not found, a missing,
+unreadable or unwritable attribute, or a read-back mismatch is logged
+and the exit status is 1, after the other ports were handled; running it
+again is harmless.
 .TP
 .B status
 Print the state of each configured target as one JSON object: whether it
@@ -234,7 +270,8 @@ Device configuration, default \fI@CONFIG_PATH@/device.conf\fR.
 .TP
 .BI \-w " seconds"
 How long \fBapply\fR waits for the backstores, 0 to 3600. The default is
-3 seconds per LUN, at least 60.
+3 seconds per LUN, at least 60. For \fBfc-target-mode\fR: how long it
+waits for the ports, and then for each changed port's link, default 60.
 .TP
 .B \-f
 Let \fBapply\fR remove or move LUNs even when that drops persistent
@@ -288,7 +325,8 @@ Failure. \fBapply\fR stops at the first error. \fBfc-prepare
 \-\-apply\fR: an error before any change (a missing target directory,
 less room in \fI/boot\fR than 3 times the initrd, a failed backup or
 staged copy, which is then deleted). \fB\-\-recover\fR: a manifest it
-does not accept.
+does not accept. \fBfc-target-mode\fR: a listed port it could not
+make a target.
 .TP
 .B 2
 \fBfc-prepare\fR refused: discovery of a port was incomplete. With
@@ -357,10 +395,11 @@ still logged in are kept (exit 4).
 .PP
 \fBQLogic\fR (\fBqla2xxx\fR, exported through \fBtcm_qla2xxx\fR). Ports are
 used as targets only, in one of two \fBqla2xxx\fR module setups:
-\fBqlini_mode=disabled\fR, which makes every port a target, or
 \fBqlini_mode=dual\fR with the port's own
 \fI/sys/class/scsi_host/host\fIN\fI/qlini_mode\fR set to \fBdisabled\fR,
-which lets other ports of the host stay initiators. \fBenabled\fR
+which lets other ports of the host stay initiators and is what
+\fBfc-prepare\fR sets up, or \fBqlini_mode=disabled\fR, which makes
+every port a target. \fBenabled\fR
 (initiator only), \fBexclusive\fR (switches the port to target when a
 target is enabled) and \fBdual\fR with the port's own mode anything but
 \fBdisabled\fR are refused, the port degraded: in each the port keeps or
@@ -368,7 +407,9 @@ can take the initiator role, and a role change resets the adapter.
 \fI/usr/share/mhvtl/qla2xxx-target.conf.sample\fR is a \fBmodprobe.d\fR(5)
 example. \fBqla2xxx\fR is in the initrd, so rebuild it after the change
 (\fBupdate-initramfs \-u\fR, \fBdracut \-f\fR) and reboot;
-\fBfc-prepare\fR prints the lines for the listed ports.
+\fBfc-prepare\fR prints the lines for the listed ports. In dual mode
+the ports are initiators from the module load until
+\fBmhvtl-fc-target-mode.service\fR has run.
 A port has no link in this mode until its target is enabled; once it is,
 a link that isn't \fBOnline\fR degrades the port, also right after
 \fBapply\fR enabled it (after waiting up to 10 seconds for the link).
@@ -462,12 +503,14 @@ the files, the transaction id, the kernel release, the initrd tool, the
 initrd with its mode, owner and SELinux context, the checksum of all
 target files as the transaction leaves them, and per file whether it
 existed, its mode, owner and SELinux context (\fBsecurity.selinux\fR,
-when set), its backup and the checksum of the new content; nothing
+when set), its backup, the checksum of the new content, and whether its
+directory is to be made (\fBmade-dir\fR, the drop-in's only); nothing
 written yet.
 .TP
 .B backed-up
 each existing file and the initrd copied to
-\fIpath\fB.mhvtl-bak.\fIid\fR, and the new files written beside their
+\fIpath\fB.mhvtl-bak.\fIid\fR, the drop-in directory made if
+recorded, and the new files written beside their
 targets as \fIpath\fB.mhvtl-new.\fIid\fR with the original's mode,
 owner and context, all \fBfsync\fR(2)ed. Neither suffix matches the
 \fB*.conf\fR and \fB*.rules\fR names \fBmodprobe.d\fR(5),
@@ -486,13 +529,14 @@ partitions of \fI/etc/kernel/proxmox-boot-uuids\fR.
 .TP
 .B done
 kept as the record of what to undo, whose commands are printed: remove
-the files that did not exist, copy back the backups and the previous
-initrd. The next transaction keeps it as \fIfc-prepare.txn.id\fR.
+the files that did not exist and the directory made, copy back the
+backups and the previous initrd. The next transaction keeps it as \fIfc-prepare.txn.id\fR.
 .PP
 A failure before the first install deletes the copies and the manifest
 (exit 1). A failure after it rolls back (exit 5): a file the transaction
-created is removed and a file it changed restored from its backup, each
-only if it still holds what was written; then the tool rebuilds the
+created is removed (and the directory it made, when empty) and a file
+it changed restored from its backup, each only if it still holds what
+was written; then the tool rebuilds the
 initrd from the restored files, and only if that fails is the backup
 copied back (on Proxmox VE then run \fBproxmox-boot-tool refresh\fR).
 A file or initrd changed by someone else since is left as it is and
@@ -516,6 +560,10 @@ after their record was deleted, and the fence markers.
 .I /var/lib/mhvtl/fc-prepare.txn
 The \fBfc-prepare \-\-apply\fR transaction, with \fIfc-prepare.lock\fR
 beside it; see \fBFC-PREPARE TRANSACTION\fR.
+.TP
+.I /etc/mhvtl/fc-target-ports
+The \fBqla2xxx\fR ports \fBfc-target-mode\fR makes targets, one WWPN a
+line, \fB#\fR comments; written by \fBfc-prepare \-\-apply\fR.
 .SH NOTES
 \fBmhvtl-fabrics.service\fR runs \fBapply\fR after \fBmhvtl.target\fR is up
 and \fBremove\fR before it stops. It is also part of

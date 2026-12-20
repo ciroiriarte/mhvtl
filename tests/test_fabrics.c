@@ -3531,7 +3531,7 @@ void test_qla_modes(void)
 		/* refused */
 		{ "enabled", NULL, "qlini_mode=enabled makes every port an initiator" },
 		{ "exclusive", NULL, "qlini_mode=exclusive switches host7 from initiator to target" },
-		{ "dual", "enabled", "host7's is enabled; write disabled to /sys/class/scsi_host/host7/qlini_mode" },
+		{ "dual", "enabled", "host7's is enabled; for the ports fc-prepare lists, mhvtl-fc-target-mode.service writes disabled to /sys/class/scsi_host/host7/qlini_mode at boot" },
 		{ "dual", "exclusive", "host7's is exclusive" },
 		{ "dual", "dual", "host7's is dual" },
 		{ "disabled", "disabled", "host7 has its own qlini_mode (disabled) while the qla2xxx qlini_mode is disabled" },
@@ -4398,9 +4398,39 @@ static void prep_expect(const char (*ports)[FAB_WWN_MAX], int n,
 }
 
 static const char PORTS_B[][FAB_WWN_MAX] = { FC_B };
+static const char PORTS_BC[][FAB_WWN_MAX] = { FC_B, FC_C };
 static const char PORTS_E[][FAB_WWN_MAX] = { FC_E };
 
-/* qla2xxx in initiator mode, every qla2xxx port listed: disabled */
+#define QLA_CONF	"etc/modprobe.d/qla2xxx-target.conf"
+#define NEW_QLA_CONF	"options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"
+#define PORTS_FILE	"etc/mhvtl/fc-target-ports"
+#define DROPIN_D	"etc/systemd/system/sysinit.target.d"
+#define DROPIN		DROPIN_D "/mhvtl-fc-target-mode.conf"
+#define PORTS_HDR	"# Written by mhvtl-fabrics fc-prepare --apply: qla2xxx target ports\n"
+#define NEW_PORTS	PORTS_HDR FC_B "\n"
+#define NEW_DROPIN	"[Unit]\nWants=mhvtl-fc-target-mode.service\n"
+#define TMODE_UNIT_F	"usr/lib/systemd/system/mhvtl-fc-target-mode.service"
+
+#define QLA_CONF_E(tape) \
+	"  module options: dual mode, so other qla2xxx ports stay initiators:\n" \
+	"    echo 'options qla2xxx qlini_mode=dual' > /etc/modprobe.d/qla2xxx-target.conf\n" \
+	tape
+#define QLA_TAPE_E "    echo 'options qla2xxx ql2xtgt_tape_enable=1' >> /etc/modprobe.d/qla2xxx-target.conf\n"
+#define QLA_PORTS_E(wwn) \
+	"  the ports mhvtl-fc-target-mode.service makes targets at each boot:\n" \
+	"    echo '# Written by mhvtl-fabrics fc-prepare --apply: qla2xxx target ports' > /etc/mhvtl/fc-target-ports\n" \
+	"    echo '" wwn "' >> /etc/mhvtl/fc-target-ports\n" \
+	"  start it at boot:\n" \
+	"    mkdir -p /etc/systemd/system/sysinit.target.d\n" \
+	"    echo '[Unit]' > /etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf\n" \
+	"    echo 'Wants=mhvtl-fc-target-mode.service' >> /etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf\n"
+#define QLA_REBOOT_E \
+	"  then reboot: qla2xxx loads in dual mode with these options, and mhvtl-fc-target-mode.service turns initiator mode off on the ports listed\n"
+
+/*
+ * qla2xxx in initiator mode: always dual mode, so other qla2xxx ports stay
+ * initiators, and the listed port in fc-target-ports for the boot unit
+ */
 void test_prep_qla_disabled(void)
 {
 	prep_qla("enabled\n", NULL, OS_DEBIAN);
@@ -4408,21 +4438,20 @@ void test_prep_qla_disabled(void)
 		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
 		"qla2xxx (tcm_qla2xxx):\n"
 		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=enabled, not a target\n"
-		"  module options:\n"
-		"    echo 'options qla2xxx qlini_mode=disabled' > /etc/modprobe.d/qla2xxx-target.conf\n"
-		"    echo 'options qla2xxx ql2xtgt_tape_enable=1' >> /etc/modprobe.d/qla2xxx-target.conf\n"
-		"  qla2xxx loads from the initrd: rebuild it and reboot:\n"
+		QLA_CONF_E(QLA_TAPE_E)
+		QLA_PORTS_E(FC_B)
+		"  qla2xxx loads from the initrd: rebuild it:\n"
 		"    update-initramfs -u\n"
+		QLA_REBOOT_E
 		"  tcm_qla2xxx is not loaded; mhvtl-fabrics.service loads it, or now:\n"
 		"    modprobe tcm_qla2xxx\n");
 	prep_teardown();
 }
 
 /*
- * An unlisted qla2xxx sibling must stay initiator: dual plus the port's
- * own mode. A host already in dual mode needs the per-host write only.
- * Below 6.19 no FC-Tape line, a note instead; no tcm_qla2xxx built, and on
- * EL9 how to get it.
+ * An unlisted qla2xxx sibling changes nothing: it stays initiator under
+ * dual mode. Below 6.19 no FC-Tape line, a note instead; no tcm_qla2xxx
+ * built, and on EL9 how to get it.
  */
 void test_prep_qla_dual(void)
 {
@@ -4437,39 +4466,69 @@ void test_prep_qla_dual(void)
 		"kernel 5.14.0-503.el9.x86_64, Rocky Linux 9.5 (Blue Onyx): initrd by dracut\n"
 		"qla2xxx (tcm_qla2xxx):\n"
 		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=enabled, not a target\n"
-		"  module options:\n"
-		"    echo 'options qla2xxx qlini_mode=dual' > /etc/modprobe.d/qla2xxx-target.conf\n"
-		"  qla2xxx loads from the initrd: rebuild it and reboot:\n"
+		QLA_CONF_E("")
+		QLA_PORTS_E(FC_B)
+		"  qla2xxx loads from the initrd: rebuild it:\n"
 		"    dracut -f\n"
-		"  dual, because " FC_C " (host8) must stay initiator (not in fabrics.conf FC or --port); after each boot, before mhvtl-fabrics apply runs:\n"
-		"    echo disabled > /sys/class/scsi_host/host7/qlini_mode\n"
+		QLA_REBOOT_E
 		"note: tcm_qla2xxx on kernel 5.14.0-503.el9.x86_64: below 7.0 remove doesn't disable the target (a toggle hung on 6.12, not on 7.x) and keeps the empty ACLs of initiators still logged in\n"
 		"note: FC-Tape (ql2xtgt_tape_enable) needs Linux 6.19 or later\n"
 		"note: tcm_qla2xxx is not built for kernel 5.14.0-503.el9.x86_64\n"
 		"note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
 	prep_teardown();
 
-	/* Already dual: the port's own mode only, no module change */
+	/* Already dual with the files set: the port's own mode only, now */
 	prep_qla("dual\n", "enabled", OS_DEBIAN);
 	fake_fc_host("host8", FC_C, "qla2xxx");
+	put_file(QLA_CONF, NEW_QLA_CONF);
+	put_file(PORTS_FILE, NEW_PORTS);
+	put_file(DROPIN, NEW_DROPIN);
 	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
 	TEST_CHECK_(strstr(out, ": qlini_mode=dual, host7 qlini_mode=enabled, not a target\n"
-			   "  after each boot, before mhvtl-fabrics apply runs:\n"
-			   "    echo disabled > /sys/class/scsi_host/host7/qlini_mode\n") &&
-		    !strstr(out, "modprobe.d"), "%s", out);
+			   "  module options: dual mode, so other qla2xxx ports stay initiators:\n"
+			   "    /etc/modprobe.d/qla2xxx-target.conf: already set\n"
+			   "  the ports mhvtl-fc-target-mode.service makes targets at each boot:\n"
+			   "    /etc/mhvtl/fc-target-ports: already set\n"
+			   "  start it at boot:\n"
+			   "    /etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf: already set\n"
+			   "  then reboot, or now (each port it changes resets):\n"
+			   "    mhvtl-fabrics fc-target-mode\n") &&
+		    !strstr(out, "echo") && !strstr(out, "    update-initramfs"), "%s", out);
 	free(out);
 	prep_teardown();
 }
 
-/* A qla2xxx port in target mode, tcm_qla2xxx loaded: ready, nothing to do */
+/*
+ * A port in target mode the old way (module-wide disabled): ready, but the
+ * module moves to dual mode; set up as fc-prepare does: nothing to do
+ */
 void test_prep_qla_ready(void)
 {
+	char *out;
+
 	prep_qla("disabled\n", NULL, OS_DEBIAN);
 	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
 	prep_expect(PORTS_B, 1,
 		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
 		"qla2xxx (tcm_qla2xxx):\n"
-		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=disabled, ready\n");
+		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=disabled, ready\n"
+		QLA_CONF_E(QLA_TAPE_E)
+		QLA_PORTS_E(FC_B)
+		"  qla2xxx loads from the initrd: rebuild it:\n"
+		"    update-initramfs -u\n"
+		QLA_REBOOT_E);
+	prep_teardown();
+
+	prep_qla("dual\n", "disabled", OS_DEBIAN);
+	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
+	put_file(QLA_CONF, NEW_QLA_CONF);
+	put_file(PORTS_FILE, NEW_PORTS);
+	put_file(DROPIN, NEW_DROPIN);
+	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "qlini_mode=dual, host7 qlini_mode=disabled, ready\n") &&
+		    !strstr(out, "echo") && !strstr(out, "reboot") &&
+		    !strstr(out, "    update-initramfs"), "%s", out);
+	free(out);
 	prep_teardown();
 }
 
@@ -4655,9 +4714,9 @@ void test_prep_refused(void)
 	prep_teardown();
 
 	/*
-	 * A qla2xxx port needs a module-wide change, and the driver of another
-	 * fc_host can't be read: whether disabled would turn it into a target
-	 * is unknown. Refused after the port was discovered, still silent.
+	 * The driver of another fc_host can't be read: whether it is a
+	 * qla2xxx target now, which dual mode would end, is unknown. Refused
+	 * after the port was discovered, still silent.
 	 */
 	prep_qla("enabled\n", NULL, OS_DEBIAN);
 	fake_fc_host("host8", FC_C, "qla2xxx");
@@ -4665,7 +4724,7 @@ void test_prep_refused(void)
 		 root);
 	TEST_ASSERT(unlink(p) == 0);
 	TEST_CHECK(prep_run(PORTS_B, 1, &out) == 2);
-	TEST_CHECK_(strstr(err, "host8: cannot read its port name and driver") != NULL,
+	TEST_CHECK_(strstr(err, "host8: cannot read its port name and driver, so whether it is a qla2xxx target now is unknown") != NULL,
 		    "%s", err);
 	TEST_CHECK_(!*out, "%s", out);
 	free(out);
@@ -4698,7 +4757,7 @@ void test_prep_holders(void)
 			   "    in use: multipath map mpatha (dm-0) on sdb\n"
 			   "    in use: sdb1 is an LVM PV: volume vg0-backup (dm-1)\n"
 			   "    in use: vg0-backup mounted on /srv/backup\n"
-			   "  module options:\n") != NULL, "%s", out);
+			   "  module options: dual mode") != NULL, "%s", out);
 	free(out);
 	prep_teardown();
 }
@@ -4709,10 +4768,8 @@ void test_prep_holders(void)
 #define OLD_INITRD	"old initrd\n"
 #define OLD_MODULES	"# List of modules\nlpfc_x"
 #define MANIFEST	"var/lib/mhvtl/fc-prepare.txn"
-#define QLA_CONF	"etc/modprobe.d/qla2xxx-target.conf"
 #define RULES		"etc/udev/rules.d/70-mhvtl-efct.rules"
 #define MODULES		"etc/initramfs-tools/modules"
-#define NEW_QLA_CONF	"options qla2xxx qlini_mode=disabled\noptions qla2xxx ql2xtgt_tape_enable=1\n"
 #define NEW_RULES	"ACTION==\"add\", SUBSYSTEM==\"pci\", KERNEL==\"0000:09:00.0\", ATTR{driver_override}=\"efct\", RUN{builtin}+=\"kmod load efct\"\n"
 
 static const char PORTS_BE[][FAB_WWN_MAX] = { FC_B, FC_E };
@@ -4796,6 +4853,9 @@ static void apply_fixture(const char *os)
 	put_file("etc/udev/rules.d/.keep", "");
 	put_file("etc/dracut.conf.d/.keep", "");
 	put_file("var/lib/.keep", "");
+	put_file("etc/mhvtl/.keep", "");
+	put_file("etc/systemd/system/.keep", "");
+	put_file(TMODE_UNIT_F, "[Unit]\n");
 	snprintf(p, sizeof(p), "%s/initrd-tool", root);
 	fp = fopen(p, "w");
 	TEST_ASSERT(fp != NULL);
@@ -4835,6 +4895,8 @@ static void apply_teardown(void)
 static int untouched(void)
 {
 	return holds(QLA_CONF, NULL) && holds(RULES, NULL) &&
+	       holds(PORTS_FILE, NULL) && holds(DROPIN, NULL) &&
+	       count_named("sysinit.target.d") == 0 &&
 	       holds(MODULES, OLD_MODULES) && holds(INITRD, OLD_INITRD) &&
 	       count_named(".mhvtl-new.") == 0 &&
 	       count_named(".mhvtl-restore.") == 0;
@@ -4843,6 +4905,7 @@ static int untouched(void)
 static int installed(void)
 {
 	return holds(QLA_CONF, NEW_QLA_CONF) && holds(RULES, NEW_RULES) &&
+	       holds(PORTS_FILE, NEW_PORTS) && holds(DROPIN, NEW_DROPIN) &&
 	       holds(MODULES, OLD_MODULES "\nefct\n") &&
 	       holds(INITRD, "new initrd\n") && count_named(".mhvtl-new.") == 0;
 }
@@ -4983,21 +5046,26 @@ void test_prep_apply_golden(void)
 		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
 		"qla2xxx (tcm_qla2xxx):\n"
 		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=enabled, not a target\n"
-		"  module options:\n"
-		"    echo 'options qla2xxx qlini_mode=disabled' > /etc/modprobe.d/qla2xxx-target.conf\n"
-		"    echo 'options qla2xxx ql2xtgt_tape_enable=1' >> /etc/modprobe.d/qla2xxx-target.conf\n"
-		"  qla2xxx loads from the initrd: rebuild it and reboot:\n"
+		QLA_CONF_E(QLA_TAPE_E)
+		QLA_PORTS_E(FC_B)
+		"  qla2xxx loads from the initrd: rebuild it:\n"
 		"    update-initramfs -u\n"
+		QLA_REBOOT_E
 		"  tcm_qla2xxx is not loaded; mhvtl-fabrics.service loads it, or now:\n"
 		"    modprobe tcm_qla2xxx\n"
 		"fc-prepare --apply, transaction T1:\n"
 		"  new %s/etc/modprobe.d/qla2xxx-target.conf\n"
+		"  new %s/etc/mhvtl/fc-target-ports\n"
+		"  new %s/etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf\n"
 		"  running %s/initrd-tool -u -k " REL "\n"
 		"installed; reboot, or run the commands above that change the running system.\n"
 		"record: %s/var/lib/mhvtl/fc-prepare.txn; to undo:\n"
 		"    rm -f %s/etc/modprobe.d/qla2xxx-target.conf\n"
+		"    rm -f %s/etc/mhvtl/fc-target-ports\n"
+		"    rm -f %s/etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf\n"
+		"    rmdir %s/etc/systemd/system/sysinit.target.d\n"
 		"    cp -p %s/boot/initrd.img-" REL ".mhvtl-bak.T1 %s/boot/initrd.img-" REL "\n",
-		root, root, root, root, root, root);
+		root, root, root, root, root, root, root, root, root, root, root);
 	TEST_CHECK_(!strcmp(out, want), "got:\n%s\nwant:\n%s", out, want);
 	free(out);
 	apply_teardown();
@@ -5166,9 +5234,9 @@ void test_prep_apply_refused(void)
 	char *out;
 
 	/*
-	 * An unlisted qla2xxx sibling: dual keeps it initiator only with a
-	 * per-host qlini_mode. Not in dual mode, the attribute is hidden, so
-	 * its absence says nothing: Linux 4.20 and later have it
+	 * An unlisted qla2xxx sibling stays initiator in dual mode. Not in
+	 * dual mode, the per-host attribute is hidden, so its absence says
+	 * nothing: Linux 4.20 and later have it
 	 */
 	apply_fixture(OS_DEBIAN);
 	fake_fc_host("host8", FC_C, "qla2xxx");
@@ -5178,19 +5246,18 @@ void test_prep_apply_refused(void)
 	free(out);
 	apply_teardown();
 
-	/* Before 4.20, and not in dual mode: unknown, so refused */
+	/*
+	 * Before 4.20, and not in dual mode: unknown, so refused, also with
+	 * no sibling: no module-wide disabled fallback
+	 */
 	apply_fixture(OS_DEBIAN);
 	strcpy(fab_kernel_release, "4.19.0-27-amd64");
-	fake_fc_host("host8", FC_C, "qla2xxx");
-	prep_pci_id("host8", "0x1077\n", "0x2031\n");
-	expect_refused("qlini_mode would change for " FC_C " (host8) too, not in fabrics.conf FC or --port, and dual mode can't be shown to keep it initiator: whether kernel 4.19.0-27-amd64 has a per-host qlini_mode is unknown");
+	expect_refused("whether kernel 4.19.0-27-amd64 has a per-host qlini_mode is unknown: it came in Linux 4.20 and shows only while qla2xxx runs in dual mode, which it doesn't (qlini_mode=enabled); fc-prepare makes qla2xxx target ports with dual mode and their own qlini_mode");
 	apply_teardown();
 
 	/* In dual mode a host without the attribute is proof: refused */
 	apply_fixture(OS_DEBIAN);
 	put_file("sys/module/qla2xxx/parameters/qlini_mode", "dual\n");
-	fake_fc_host("host8", FC_C, "qla2xxx");
-	prep_pci_id("host8", "0x1077\n", "0x2031\n");
 	expect_refused("qla2xxx runs in dual mode and host7 has no qlini_mode of its own: this kernel has no per-host qlini_mode");
 	apply_teardown();
 
@@ -5225,6 +5292,19 @@ void test_prep_apply_refused(void)
 	TEST_CHECK(holds(QLA_CONF, "options qla2xxx qlini_mode=dual\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
 	apply_teardown();
 
+	/* Already in dual mode: the sibling changes nothing, no ack needed */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "dual\n");
+	put_file("sys/class/scsi_host/host7/qlini_mode", "enabled\n");
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/class/scsi_host/host8/qlini_mode", "enabled\n");
+	put_file("sys/devices/pci0000:00/0000:08:00.0/host8/rport-8:0-0/target8:0:0/8:0:0:0/block/sdc/size", "0\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(!strstr(out, "--ack-in-use-dual"), "%s", out);
+	free(out);
+	apply_teardown();
+
 	/* --ack-in-use-dual never covers a listed port */
 	apply_fixture(OS_DEBIAN);
 	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
@@ -5233,18 +5313,47 @@ void test_prep_apply_refused(void)
 	apply_teardown();
 
 	/*
-	 * A listed sibling left out by --port becomes a target too: what's
-	 * behind it counts
+	 * A sibling in fabrics.conf FC but left out by --port stays initiator
+	 * now: what's behind it counts as for any unlisted one
 	 */
 	apply_fixture(OS_DEBIAN);
 	fake_fc_host("host8", FC_C, "qla2xxx");
 	prep_pci_id("host8", "0x1077\n", "0x2031\n");
 	put_file("sys/devices/pci0000:00/0000:08:00.0/host8/target8:0:0/8:0:0:0/block/sdc/size", "0\n");
 	TEST_CHECK(apply_ports(PORTS_B, 1, listed, 2, &out) == 2);
-	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) would become a target too, and disk sdc sits behind it") != NULL,
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) would change to dual mode, and disk sdc sits behind it") != NULL,
 		    "%s", err);
 	free(out);
 	TEST_CHECK(untouched() && holds(MANIFEST, NULL));
+	apply_teardown();
+
+	/*
+	 * A sibling that is a target now, or that an earlier fc-prepare
+	 * listed, would become an initiator: refused, also when the module
+	 * is dual already, until --port names it too
+	 */
+	apply_fixture(OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file(PORTS_FILE, PORTS_HDR FC_C "\n");
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) is a target now and would become an initiator: name it with --port too") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(holds(PORTS_FILE, PORTS_HDR FC_C "\n") && holds(MANIFEST, NULL));
+	TEST_CHECK(apply_ports(PORTS_BC, 2, PORTS_BC, 2, &out) == 0);
+	TEST_CHECK(holds(PORTS_FILE, PORTS_HDR FC_B "\n" FC_C "\n"));
+	free(out);
+	apply_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "dual\n");
+	put_file("sys/class/scsi_host/host7/qlini_mode", "enabled\n");
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+	put_file("sys/class/scsi_host/host8/qlini_mode", "disabled\n");
+	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
+	expect_refused(FC_C " (host8, PCI 0000:08:00.0) is a target now and would become an initiator");
 	apply_teardown();
 
 	/* An FC port no target driver takes */
@@ -5366,8 +5475,8 @@ void test_prep_apply_refused_options(void)
 
 	/* The same value elsewhere, other modules' options: no conflict */
 	apply_fixture(OS_DEBIAN);
-	put_file("lib/modprobe.d/qla.conf", "options qla2xxx qlini_mode=disabled\noptions qla2xxxx qlini_mode=enabled\n#options qla2xxx qlini_mode=enabled\n");
-	put_file("proc/cmdline", "qla2xxx.qlini_mode=disabled lpfc.qlini_mode=enabled\n");
+	put_file("lib/modprobe.d/qla.conf", "options qla2xxx qlini_mode=dual\noptions qla2xxxx qlini_mode=enabled\n#options qla2xxx qlini_mode=enabled\n");
+	put_file("proc/cmdline", "qla2xxx.qlini_mode=dual lpfc.qlini_mode=enabled\n");
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
 	free(out);
 	TEST_CHECK(installed());
@@ -5417,6 +5526,11 @@ void test_prep_manifest_invalid(void)
 		{ HEAD("1", "0") TAIL("/boot/initrd.img-x", "1")
 		  FILE_("/etc/initramfs-tools/modules",
 			"/etc/initramfs-tools/modules.mhvtl-new.1", "/etc/shadow", "1") "end\n", "(backup)" },
+		/* a directory to remove that is not the drop-in's */
+		{ HEAD("1", "0") TAIL("/boot/initrd.img-x", "1")
+		  FILE_("/etc/mhvtl/fc-target-ports",
+			"/etc/mhvtl/fc-target-ports.mhvtl-new.1", "-", "0") "made-dir 1\nend\n",
+		  "(existed, installed, made-dir or mode)" },
 	};
 #undef HEAD
 #undef TAIL
@@ -5597,7 +5711,7 @@ void test_prep_apply_initrd_rollback(void)
 	apply_fixture(OS_DEBIAN);
 	TEST_CHECK(killed_at("rebuilt", 0));
 	put_file("initrd.stamp", "again");
-	TEST_CHECK(killed_at("recovering:4", 1));
+	TEST_CHECK(killed_at("recovering:6", 1));
 	TEST_CHECK(holds(INITRD, "old initrd again\n"));
 	TEST_CHECK_(recover_run(&out) == 0, "%s", out);
 	free(out);
@@ -5789,7 +5903,6 @@ void test_prep_apply_commented_rule(void)
  */
 void test_prep_apply_unknown(void)
 {
-	static const char listed[][FAB_WWN_MAX] = { FC_B, FC_C };
 	char *out;
 
 	apply_fixture(OS_DEBIAN);
@@ -5883,24 +5996,6 @@ void test_prep_apply_unknown(void)
 	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
 	expect_refused(FC_C ": cannot read ");
 	apply_teardown();
-
-	/* A listed sibling left out by --port: --ack-dedicated, not dual's */
-	apply_fixture(OS_DEBIAN);
-	fake_fc_host("host8", FC_C, "qla2xxx");
-	prep_pci_id("host8", "0x1077\n", "0x2031\n");
-	put_file("sys/class/fc_host/host8/port_state", "Linkdown\n");
-	apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
-	TEST_CHECK(apply_ports(PORTS_B, 1, listed, 2, &out) == 2);
-	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) would become a target too: port_state Linkdown, so what sits behind it is unknown; --ack-dedicated " FC_C) != NULL,
-		    "%s", err);
-	free(out);
-	strcpy(apply_ack[0], FC_C);
-	n_apply_ack = 1;
-	TEST_CHECK_(apply_ports(PORTS_B, 1, listed, 2, &out) == 0, "%s", err);
-	TEST_CHECK_(strstr(out, "  --ack-dedicated: " FC_C " (host8, PCI 0000:08:00.0): port_state Linkdown; accepted as dedicated\n") != NULL,
-		    "%s", out);
-	free(out);
-	apply_teardown();
 }
 
 /* A disk appears behind host7 after the backups */
@@ -5939,6 +6034,86 @@ void test_prep_apply_revalidate(void)
 	TEST_CHECK(holds(MODULES, OLD_MODULES "\nlocal\n") && holds(QLA_CONF, NULL) &&
 		   holds(INITRD, OLD_INITRD));
 	TEST_CHECK(holds(MANIFEST, NULL) && count_named(".mhvtl-") == 0);
+	apply_teardown();
+}
+
+/*
+ * The drop-in directory: made and removed again when fc-prepare made it,
+ * left with what else is in it when it existed; an earlier fc-prepare's
+ * module-wide disabled moves to dual; no unit, no install
+ */
+void test_prep_apply_dropin_dir(void)
+{
+	char p[1024], *out, *m;
+
+	/*
+	 * Made by it: in the manifest, removed by --recover; killed after the
+	 * rename, before the manifest says installed
+	 */
+	apply_fixture(OS_DEBIAN);
+	TEST_ASSERT(killed_at("after-install:3", 0));
+	m = slurp_rel(MANIFEST);
+	TEST_CHECK_(m && strstr(m, "file /etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf\n"
+				   "existed 0\n") &&
+		    strstr(m, "made-dir 1\nfile /etc/udev/rules.d/70-mhvtl-efct.rules\n"),
+		    "%s", m ? m : "");
+	free(m);
+	TEST_CHECK(holds(DROPIN, NEW_DROPIN));
+	TEST_CHECK_(recover_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  removed " ) && strstr(out, "/" DROPIN_D "\n"), "%s", out);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+
+	/* Made by it, but someone added a drop-in since: the directory stays */
+	apply_fixture(OS_DEBIAN);
+	TEST_ASSERT(killed_at("rebuilt", 0));
+	put_file(DROPIN_D "/other.conf", "[Unit]\n");
+	TEST_CHECK_(recover_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(holds(DROPIN, NULL) && holds(DROPIN_D "/other.conf", "[Unit]\n"));
+	apply_teardown();
+
+	/* There already, with another drop-in: kept */
+	apply_fixture(OS_DEBIAN);
+	put_file(DROPIN_D "/other.conf", "[Unit]\n");
+	TEST_ASSERT(killed_at("rebuilt", 0));
+	m = slurp_rel(MANIFEST);
+	TEST_CHECK_(m && !strstr(m, "made-dir 1\n"), "%s", m ? m : "");
+	free(m);
+	TEST_CHECK_(recover_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(holds(DROPIN, NULL) && holds(DROPIN_D "/other.conf", "[Unit]\n"));
+	apply_teardown();
+
+	/* There already, empty: not made, so not removed */
+	apply_fixture(OS_DEBIAN);
+	snprintf(p, sizeof(p), "%s/" DROPIN_D, root);
+	TEST_ASSERT(mkdir(p, 0755) == 0);
+	TEST_ASSERT(apply_run(&out) == 0);
+	TEST_CHECK_(!strstr(out, "rmdir"), "%s", out);
+	free(out);
+	apply_teardown();
+
+	/* An earlier fc-prepare's qlini_mode=disabled: replaced by dual */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "disabled\n");
+	put_file(QLA_CONF, "options qla2xxx qlini_mode=disabled\noptions qla2xxx ql2xtgt_tape_enable=1\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  changed ") && strstr(out, "/etc/modprobe.d/qla2xxx-target.conf\n"),
+		    "%s", out);
+	free(out);
+	TEST_CHECK(installed());
+	TEST_CHECK(holds(QLA_CONF ".mhvtl-bak.T1", "options qla2xxx qlini_mode=disabled\noptions qla2xxx ql2xtgt_tape_enable=1\n"));
+	apply_teardown();
+
+	/* mhvtl-fc-target-mode.service not installed: nothing would start it */
+	apply_fixture(OS_DEBIAN);
+	del_file(TMODE_UNIT_F);
+	expect_refused("mhvtl-fc-target-mode.service is not installed");
+	put_file("lib/systemd/system/mhvtl-fc-target-mode.service", "[Unit]\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
 	apply_teardown();
 }
 
@@ -5983,7 +6158,7 @@ void test_prep_apply_rollback(void)
 	 */
 	apply_fixture(OS_DEBIAN);
 	put_file("initrd.rc", "1\n");
-	strcpy(fab_prep_fail_at, "restore:3");
+	strcpy(fab_prep_fail_at, "restore:5");
 	TEST_CHECK(apply_run(&out) == 6);
 	TEST_CHECK_(strstr(out, "rollback incomplete; by hand:\n") &&
 		    strstr(out, "/etc/initramfs-tools/modules.mhvtl-bak.T1 ") &&
@@ -6010,7 +6185,8 @@ void test_prep_apply_killed(void)
 		"planned", "backup:1", "backup:2", "backed-up",
 		"before-install:1", "after-install:1", "before-install:2",
 		"after-install:2", "before-install:3", "after-install:3",
-		"before-rebuild", "after-rebuild", "rebuilt",
+		"before-install:4", "after-install:4", "before-install:5",
+		"after-install:5", "before-rebuild", "after-rebuild", "rebuilt",
 		"torn:backed-up", "torn:installing", "torn:installed",
 		"torn:rebuilt", "torn:done",
 	};
@@ -6081,6 +6257,7 @@ void test_prep_recover_killed(void)
 {
 	static const char *const at[] = {
 		"recovering:1", "recovering:2", "recovering:3", "recovering:4",
+		"recovering:5", "recovering:6",
 		"torn:recovering", "torn:done",
 	};
 	char	*out, *m1, *m2;
@@ -6217,6 +6394,218 @@ void test_status_schema(void)
 	qla_teardown();
 }
 
+/* ---- fc-target-mode ---- */
+
+#define HOST7_MODE	"sys/class/scsi_host/host7/qlini_mode"
+#define HOST8_MODE	"sys/class/scsi_host/host8/qlini_mode"
+#define HOST7_NAME	"sys/class/fc_host/host7/port_name"
+
+static int	 tmode_waits, tmode_settles, tmode_writes;
+static char	 tmode_after_write[256];	/* host7 reads this after a write */
+static int	 tmode_name_after;		/* host7's port name after waits */
+static int	 tmode_online_after;		/* host7 Online after settles */
+
+static void tmode_hook(const char *at)
+{
+	if (!strcmp(at, "wait") && ++tmode_waits == tmode_name_after)
+		put_file(HOST7_NAME, "0x200134800d2051a9\n");
+	if (!strncmp(at, "written:", 8)) {
+		tmode_writes++;
+		if (tmode_after_write[0])
+			put_file(HOST7_MODE, tmode_after_write);
+	}
+	if (!strcmp(at, "settle:host7") && ++tmode_settles == tmode_online_after)
+		put_file("sys/class/fc_host/host7/port_state", "Online\n");
+}
+
+/*
+ * qla2xxx in dual mode: host7 (FC_B) listed, initiator; host8 (FC_C)
+ * not listed, initiator
+ */
+static void tmode_fixture(void)
+{
+	prep_qla("dual\n", "enabled", OS_DEBIAN);
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	put_file(HOST8_MODE, "Supported options: enabled | disabled | dual | exclusive\n"
+		 "Current selection: enabled\n");
+	put_file(PORTS_FILE, NEW_PORTS);
+	fab_tmode_hook = tmode_hook;
+	tmode_waits = tmode_settles = tmode_writes = 0;
+	tmode_after_write[0] = '\0';
+	tmode_name_after = tmode_online_after = 0;
+}
+
+static void tmode_teardown(void)
+{
+	fab_tmode_hook = NULL;
+	prep_teardown();
+}
+
+static int tmode_run(int wait_ms, char **out)
+{
+	size_t	 len;
+	FILE	*fp = open_memstream(out, &len);
+	int	 ret;
+
+	TEST_ASSERT(fp != NULL);
+	ret = fab_fc_target_mode(fp, wait_ms);
+	fclose(fp);
+	return ret;
+}
+
+/* A listed port goes to disabled, read back; the unlisted one untouched */
+void test_tmode_set(void)
+{
+	char *out;
+
+	tmode_fixture();
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	tmode_online_after = 2;
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	TEST_CHECK_(strstr(out, "fc-target-mode: " FC_B " (host7): qlini_mode enabled -> disabled; port_state Online after ") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(holds(HOST7_MODE, "disabled\n"));
+	TEST_CHECK(holds(HOST8_MODE, "Supported options: enabled | disabled | dual | exclusive\n"
+			 "Current selection: enabled\n"));
+	TEST_CHECK(tmode_writes == 1 && tmode_settles == 2);
+
+	/* Again: already disabled, no write, so no ISP reset */
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	TEST_CHECK_(strstr(out, FC_B " (host7): already a target (qlini_mode disabled)\n") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(tmode_writes == 1);
+	tmode_teardown();
+
+	/* The link stays down: logged, still a target */
+	tmode_fixture();
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	TEST_CHECK(tmode_run(300, &out) == 0);
+	TEST_CHECK_(strstr(out, "-> disabled; port_state Linkdown after ") != NULL, "%s", out);
+	free(out);
+	tmode_teardown();
+}
+
+/* host7's port name reads 0 until qla2xxx sets it: waited for */
+void test_tmode_wait_name(void)
+{
+	char *out;
+
+	tmode_fixture();
+	put_file(HOST7_NAME, "0x0\n");
+	tmode_name_after = 3;
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	TEST_MSG("%s", out);
+	free(out);
+	TEST_CHECK(tmode_waits == 3 && holds(HOST7_MODE, "disabled\n"));
+	tmode_teardown();
+
+	/*
+	 * The unlisted host8's name still 0 after the listed ports show:
+	 * waited for too (it might be a listed one), then on
+	 */
+	tmode_fixture();
+	put_file("sys/class/fc_host/host8/port_name", "0x0\n");
+	TEST_CHECK(tmode_run(300, &out) == 0);
+	free(out);
+	TEST_CHECK(tmode_waits > 0 && holds(HOST7_MODE, "disabled\n"));
+	tmode_teardown();
+
+	/* Another driver's port without a name: not waited for */
+	tmode_fixture();
+	fake_fc_host("host9", FC_E, "lpfc");
+	put_file("sys/class/fc_host/host9/port_name", "0x0\n");
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	free(out);
+	TEST_CHECK(tmode_waits == 0 && holds(HOST7_MODE, "disabled\n"));
+	tmode_teardown();
+
+	/* A listed port that never shows: exit 1 after the wait, others set */
+	tmode_fixture();
+	put_file(PORTS_FILE, PORTS_HDR FC_I1 "\n" FC_B "\n");
+	TEST_CHECK(tmode_run(300, &out) == 1);
+	TEST_CHECK_(strstr(out, "fc-target-mode: " FC_I1 ": no FC host has this port name after 0 s\n") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(tmode_waits > 0 && holds(HOST7_MODE, "disabled\n"));
+	tmode_teardown();
+
+	/* qla2xxx never loads */
+	tmode_fixture();
+	del_file("sys/module/qla2xxx/parameters/qlini_mode");
+	TEST_CHECK(tmode_run(300, &out) == 1);
+	TEST_CHECK_(strstr(out, "fc-target-mode: qla2xxx is not loaded after 0 s\n") != NULL,
+		    "%s", out);
+	free(out);
+	tmode_teardown();
+}
+
+/* What it refuses: exit 1, the attribute left as it was */
+void test_tmode_errors(void)
+{
+	char p[1024], *out;
+
+	/* Reads back something else */
+	tmode_fixture();
+	strcpy(tmode_after_write, "Current selection: enabled\n");
+	TEST_CHECK(tmode_run(5000, &out) == 1);
+	TEST_CHECK_(strstr(out, FC_B " (host7): wrote disabled to ") &&
+		    strstr(out, "/qlini_mode, but it reads enabled\n"), "%s", out);
+	free(out);
+	tmode_teardown();
+
+	/* No per-host attribute although dual */
+	tmode_fixture();
+	del_file(HOST7_MODE);
+	TEST_CHECK(tmode_run(5000, &out) == 1);
+	TEST_CHECK_(strstr(out, "although qla2xxx runs in dual mode: this kernel has no per-host qlini_mode\n") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(tmode_writes == 0);
+	tmode_teardown();
+
+	/* Not dual: the per-host mode isn't there to set */
+	tmode_fixture();
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "enabled\n");
+	TEST_CHECK(tmode_run(5000, &out) == 1);
+	TEST_CHECK_(strstr(out, "qla2xxx runs with qlini_mode=enabled: a port's own mode needs dual") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(tmode_writes == 0 && !holds(HOST7_MODE, "disabled\n"));
+	tmode_teardown();
+
+	/* Can't write it (root writes anyway) */
+	tmode_fixture();
+	snprintf(p, sizeof(p), "%s/" HOST7_MODE, root);
+	TEST_ASSERT(chmod(p, 0444) == 0);
+	if (geteuid()) {
+		TEST_CHECK(tmode_run(5000, &out) == 1);
+		TEST_CHECK_(strstr(out, FC_B " (host7): cannot write disabled to ") &&
+			    strstr(out, "Permission denied\n"), "%s", out);
+		free(out);
+	}
+	tmode_teardown();
+
+	/* No file, a bad line */
+	tmode_fixture();
+	del_file(PORTS_FILE);
+	TEST_CHECK(tmode_run(300, &out) == 1);
+	TEST_CHECK_(strstr(out, "fc-target-mode: cannot read ") != NULL, "%s", out);
+	free(out);
+	put_file(PORTS_FILE, PORTS_HDR "  # comment\n\nnot-a-wwpn\n");
+	TEST_CHECK(tmode_run(300, &out) == 1);
+	TEST_CHECK_(strstr(out, "fc-target-ports line 4: not a WWPN\n") != NULL, "%s", out);
+	free(out);
+	TEST_CHECK(tmode_writes == 0);
+	/* Only comments: nothing to do */
+	put_file(PORTS_FILE, PORTS_HDR);
+	TEST_CHECK(tmode_run(300, &out) == 0);
+	TEST_CHECK_(strstr(out, "no ports listed") != NULL, "%s", out);
+	free(out);
+	tmode_teardown();
+}
+
 TEST_LIST = {
 	{ "parse_full", test_parse_full },
 	{ "parse_field_names_are_loose", test_parse_field_names_are_loose },
@@ -6351,6 +6740,10 @@ TEST_LIST = {
 	{ "prep_apply_again", test_prep_apply_again },
 	{ "prep_apply_suse_initrd", test_prep_apply_suse_initrd },
 	{ "prep_apply_commented_rule", test_prep_apply_commented_rule },
+	{ "prep_apply_dropin_dir", test_prep_apply_dropin_dir },
+	{ "tmode_set", test_tmode_set },
+	{ "tmode_wait_name", test_tmode_wait_name },
+	{ "tmode_errors", test_tmode_errors },
 	{ "status_schema", test_status_schema },
 	{ NULL, NULL }
 };

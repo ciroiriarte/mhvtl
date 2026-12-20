@@ -10,8 +10,11 @@
 #include "fabrics.h"
 
 #define PATHLEN		1024
-/* At most: modprobe.d, udev rule, initramfs-tools modules, dracut.conf.d */
-#define PLAN_FILES	4
+/*
+ * At most: modprobe.d, fc-target-ports, the systemd drop-in, udev rule,
+ * initramfs-tools modules, dracut.conf.d
+ */
+#define PLAN_FILES	6
 
 /* The files fc-prepare writes, as printed */
 #define QLA_CONF		"/etc/modprobe.d/qla2xxx-target.conf"
@@ -19,6 +22,10 @@
 #define INITRAMFS_MODULES	"/etc/initramfs-tools/modules"
 #define DRACUT_CONF_D		"/etc/dracut.conf.d"
 #define DRACUT_EFCT_CONF	DRACUT_CONF_D "/mhvtl-efct.conf"
+/* Pulls mhvtl-fc-target-mode.service in at boot; the only directory made */
+#define TMODE_UNIT		"mhvtl-fc-target-mode.service"
+#define TMODE_DROPIN_D		"/etc/systemd/system/sysinit.target.d"
+#define TMODE_DROPIN		TMODE_DROPIN_D "/mhvtl-fc-target-mode.conf"
 
 enum distro { DISTRO_UNKNOWN, DISTRO_DEBIAN, DISTRO_DRACUT };
 

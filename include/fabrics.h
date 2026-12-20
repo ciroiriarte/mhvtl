@@ -439,8 +439,8 @@ extern char fab_prep_root[512];
  * fab_fc_wwn() writes them) - fc_host, PCI function, driver, PCI ID, SCSI
  * host and what sits behind it - and print on out, per driver and sorted
  * by WWPN, the commands that make it a target port. listed[0..n_listed)
- * are the ports mhvtl-fabrics may use: qlini_mode=disabled is offered only
- * when it turns no other qla2xxx port into a target. Executes and writes
+ * are the ports of the FC record; qla2xxx ports not in ports stay
+ * initiators (dual mode) whether listed or not. Executes and writes
  * nothing. 0 printed; 2 refused, nothing printed, the reason in errbuf
  * (a port without fc_host, or a link of its chain unreadable); -1 error.
  */

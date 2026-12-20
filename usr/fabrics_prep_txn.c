@@ -47,6 +47,7 @@
  *	staged <path>
  *	new fnv1a64:<hex>	the checksum of the content --apply writes
  *	installed 0|1
+ *	made-dir 0|1		its directory was made (TMODE_DROPIN only)
  *	end
  *
  * Paths are as printed (/etc/...), under fab_prep_root. The checksum
@@ -70,7 +71,7 @@ void (*fab_prep_hook)(const char *point);
 
 struct txn_file {
 	char	 path[128];
-	int	 existed, installed;
+	int	 existed, installed, made;
 	unsigned mode, uid, gid;
 	char	 selinux[256];		/* "" without one */
 	char	 backup[PATHLEN];	/* "" when !existed */
@@ -453,11 +454,12 @@ static int txn_save(const struct txn *t, const char *label)
 		const struct txn_file *f = &t->f[i];
 
 		fprintf(fp, "file %s\nexisted %d\nmode %04o\nowner %u %u\n"
-			"selinux %s\nbackup %s\nstaged %s\nnew %s\ninstalled %d\n",
+			"selinux %s\nbackup %s\nstaged %s\nnew %s\ninstalled %d\n"
+			"made-dir %d\n",
 			f->path, f->existed, f->mode, f->uid, f->gid,
 			f->selinux[0] ? f->selinux : "-",
 			f->backup[0] ? f->backup : "-", f->staged, f->sum,
-			f->installed);
+			f->installed, f->made);
 	}
 	fprintf(fp, "end\n");
 	if (fclose(fp)) {
@@ -480,7 +482,8 @@ static int txn_save(const struct txn *t, const char *label)
 static int is_target(const char *path)
 {
 	return !strcmp(path, QLA_CONF) || !strcmp(path, EFCT_RULES) ||
-	       !strcmp(path, INITRAMFS_MODULES) || !strcmp(path, DRACUT_EFCT_CONF);
+	       !strcmp(path, INITRAMFS_MODULES) || !strcmp(path, DRACUT_EFCT_CONF) ||
+	       !strcmp(path, FAB_FC_TARGET_PORTS) || !strcmp(path, TMODE_DROPIN);
 }
 
 /* Whether s is one or more of chars, and shorter than max */
@@ -557,8 +560,9 @@ static const char *txn_check(const struct txn *t)
 		for (j = 0; j < i; j++)
 			if (!strcmp(t->f[j].path, f->path))
 				return "file";
-		if ((f->existed | f->installed) & ~1 || f->mode > 07777)
-			return "existed, installed or mode";
+		if ((f->existed | f->installed | f->made) & ~1 || f->mode > 07777 ||
+		    (f->made && (f->existed || strcmp(f->path, TMODE_DROPIN))))
+			return "existed, installed, made-dir or mode";
 		if (prep_mkpath(want, "%s.mhvtl-new.%s", f->path, t->id) ||
 		    strcmp(want, f->staged))
 			return "staged";
@@ -682,6 +686,8 @@ static int txn_load(struct txn *t, char *errbuf, size_t errlen)
 			snprintf(f->sum, sizeof(f->sum), "%s", v);
 		} else if (!strcmp(line, "installed")) {
 			bad = sscanf(v, "%d", &f->installed) != 1;
+		} else if (!strcmp(line, "made-dir")) {
+			bad = sscanf(v, "%d", &f->made) != 1;
 		} else {
 			bad = 1;
 		}
@@ -747,9 +753,31 @@ static void print_undo(FILE *out, const struct txn *t)
 		else
 			fprintf(out, "    rm -f %s%s\n", fab_prep_root,
 				t->f[i].path);
+		if (t->f[i].made)
+			fprintf(out, "    rmdir %s" TMODE_DROPIN_D "\n", fab_prep_root);
 	}
 	fprintf(out, "    cp -p %s%s %s%s\n", fab_prep_root, t->initrd_backup,
 		fab_prep_root, t->initrd);
+}
+
+/*
+ * Remove the directory the transaction made for f, if it did and the
+ * directory is empty: 0, or -1 with the reason printed
+ */
+static int rm_made_dir(FILE *out, const struct txn_file *f)
+{
+	char p[PATHLEN];
+
+	if (!f->made || real(p, TMODE_DROPIN_D))
+		return 0;
+	if (rmdir(p)) {
+		if (errno == ENOENT || errno == ENOTEMPTY || errno == EEXIST)
+			return 0;
+		fprintf(out, "  cannot remove %s: %s\n", p, strerror(errno));
+		return -1;
+	}
+	fprintf(out, "  removed %s\n", p);
+	return sync_dir(p);
 }
 
 /*
@@ -831,7 +859,7 @@ static int undo_file(FILE *out, const struct txn *t, int i)
 		fprintf(out, "  cannot remove %s: %s\n", s, strerror(errno));
 		return -1;
 	}
-	return 0;
+	return rm_made_dir(out, f);
 }
 
 static int run_initrd(FILE *out, const struct txn *t);
@@ -953,6 +981,8 @@ static int txn_discard(FILE *out, const struct txn *t, int keep)
 			fprintf(out, "  cannot remove %s: %s\n", p, strerror(errno));
 			bad = 1;
 		}
+		if (rm_made_dir(out, &t->f[i]))
+			bad = 1;
 		if (!t->f[i].existed || real(p, t->f[i].backup))
 			continue;
 		if (keep)
@@ -1139,6 +1169,7 @@ static int txn_plan(struct txn *t, const struct prep_plan *pl, char *seen,
 	struct stat	 st;
 	static const char *const targets[] = {
 		QLA_CONF, EFCT_RULES, INITRAMFS_MODULES, DRACUT_EFCT_CONF,
+		FAB_FC_TARGET_PORTS, TMODE_DROPIN,
 	};
 	char		 p[PATHLEN], *old, *sl, sum[SUM_LEN], after[1024] = "";
 	char		 planned[PLAN_FILES][SUM_LEN];
@@ -1180,14 +1211,24 @@ static int txn_plan(struct txn *t, const struct prep_plan *pl, char *seen,
 			f->gid = getegid();
 			sk += snprintf(seen + sk, seenlen - sk, "%s absent %d\n",
 				       f->path, ENOENT);
-			/* fc-prepare creates files, not directories */
+			/*
+			 * fc-prepare creates files, and one directory: the
+			 * drop-in's, which systemd doesn't ship
+			 */
 			sl = strrchr(p, '/');
 			*sl = '\0';
+			if (!strcmp(f->path, TMODE_DROPIN) && lstat(p, &st) &&
+			    errno == ENOENT) {
+				f->made = 1;
+				sl = strrchr(p, '/');
+				*sl = '\0';
+			}
 			if (stat(p, &st) || !S_ISDIR(st.st_mode)) {
 				prep_set_err(errbuf, errlen, "%s: no such directory", p);
 				return -1;
 			}
-			*sl = '/';
+			if (real(p, f->path))
+				return -1;
 		} else {
 			prep_set_err(errbuf, errlen, "cannot read %s: %s", p,
 				strerror(errno));
@@ -1289,6 +1330,13 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 	}
 	for (i = 0; i < t->n; i++) {
 		snprintf(hook, sizeof(hook), "stage:%d", i + 1);
+		if (t->f[i].made && (real(q, TMODE_DROPIN_D) ||
+				     (mkdir(q, 0755) && errno != EEXIST) ||
+				     sync_dir(q))) {
+			prep_set_err(errbuf, errlen, "cannot create %s: %s", q,
+				strerror(errno));
+			goto discard;
+		}
 		if (real(q, t->f[i].staged) ||
 		    put_sync(q, t->f[i].data, t->f[i].len, NULL, &t->f[i], 0, 1,
 			     hook)) {

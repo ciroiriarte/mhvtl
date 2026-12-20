@@ -3415,12 +3415,12 @@ static int qla_mode_check(const char *host, char *reason, size_t len)
 	if (!strcmp(mode, "disabled"))
 		return 0;
 	if (!strcmp(mode, "enabled")) {
-		snprintf(reason, len, "qla2xxx qlini_mode=enabled makes every port an initiator; set qlini_mode=disabled (modprobe.d, then rebuild the initrd)");
+		snprintf(reason, len, "qla2xxx qlini_mode=enabled makes every port an initiator; mhvtl-fabrics fc-prepare sets dual mode and this port's own qlini_mode to disabled");
 		return -1;
 	}
 	if (!strcmp(mode, "exclusive")) {
-		snprintf(reason, len, "qla2xxx qlini_mode=exclusive switches %s from initiator to target when a target is enabled; set qlini_mode=disabled, or dual with %s set to disabled",
-			 host, host);
+		snprintf(reason, len, "qla2xxx qlini_mode=exclusive switches %s from initiator to target when a target is enabled; mhvtl-fabrics fc-prepare sets dual mode and this port's own qlini_mode to disabled",
+			 host);
 		return -1;
 	}
 	if (strcmp(mode, "dual")) {
@@ -3432,7 +3432,7 @@ static int qla_mode_check(const char *host, char *reason, size_t len)
 		return -1;
 	}
 	if (strcmp(hmode, "disabled")) {
-		snprintf(reason, len, "qla2xxx qlini_mode=dual leaves each port's role to its own qlini_mode, and %s's is %s; write disabled to /sys/class/scsi_host/%s/qlini_mode",
+		snprintf(reason, len, "qla2xxx qlini_mode=dual leaves each port's role to its own qlini_mode, and %s's is %s; for the ports fc-prepare lists, mhvtl-fc-target-mode.service writes disabled to /sys/class/scsi_host/%s/qlini_mode at boot",
 			 host, hmode, host);
 		return -1;
 	}

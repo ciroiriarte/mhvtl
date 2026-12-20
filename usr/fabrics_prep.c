@@ -830,77 +830,49 @@ static int qla_host_mode_cap(const char *mode, const char *nohost,
 }
 
 
-/*
- * Every qla2xxx port on this host: whether one isn't in listed, named in
- * sib. 0 none, 1 one or more, -1 with errbuf when a driver can't be read
- * (then the module-wide choice can't be made).
- */
-static int unlisted_qla(const char (*listed)[FAB_WWN_MAX], int n_listed,
-			char *sib, size_t len, char *errbuf, size_t errlen)
+/* Whether the WWPN list text (fc-target-ports) names wwn */
+static int in_ports_file(const char *text, const char *wwn)
 {
-	char		 p[PATHLEN], v[64], wwn[FAB_WWN_MAX], l[PATHLEN];
-	DIR		*d;
-	struct dirent	*e;
-	ssize_t		 k;
-	int		 ret = 0;
+	char		 w[FAB_WWN_MAX], line[128];
+	const char	*l, *nl;
+	size_t		 k;
 
-	sib[0] = '\0';
-	if (prep_mkpath(p, "%s/class/fc_host", sysfs_root) || !(d = opendir(p))) {
-		prep_set_err(errbuf, errlen, "cannot list %s/class/fc_host", sysfs_root);
-		return -1;
+	for (l = text; l && *l; l = nl ? nl + 1 : NULL) {
+		nl = strchr(l, '\n');
+		k = nl ? (size_t)(nl - l) : strlen(l);
+		snprintf(line, sizeof(line), "%.*s", (int)(k < 127 ? k : 127), l);
+		if (line[0] != '#' && !fab_fc_wwn(line, w) && !strcmp(w, wwn))
+			return 1;
 	}
-	while ((e = readdir(d))) {
-		if (e->d_name[0] == '.')
-			continue;
-		if (prep_mkpath(p, "%s/class/fc_host/%s/port_name", sysfs_root,
-			   e->d_name) || fab_read(p, v, sizeof(v)) ||
-		    fab_fc_wwn(v, wwn) ||
-		    prep_mkpath(p, "%s/class/fc_host/%s/device/../driver",
-			   sysfs_root, e->d_name) ||
-		    (k = readlink(p, l, sizeof(l) - 1)) < 0) {
-			prep_set_err(errbuf, errlen, "%s: cannot read its port name and driver, so whether qlini_mode=disabled would turn it into a target is unknown",
-				e->d_name);
-			ret = -1;
-			break;
-		}
-		l[k] = '\0';
-		if (strcmp(base(l), "qla2xxx") || is_listed(wwn, listed, n_listed))
-			continue;
-		snprintf(sib + strlen(sib), len - strlen(sib), "%s%s (%s)",
-			 ret ? ", " : "", wwn, e->d_name);
-		ret = 1;
-	}
-	closedir(d);
-	return ret;
+	return 0;
 }
 
 /*
- * A module-wide qlini_mode changes every qla2xxx port, also those not in
- * pp: listed ones (fabrics.conf FC ports left out by --port) become
- * targets, unlisted ones go to dual mode. --apply refuses when one can't
- * be discovered, has something behind it, or its use is unknown. For a
- * listed one, --ack-dedicated accepts unknown use; for an unlisted one in
- * dual mode, which stays initiator, --ack-in-use-dual accepts known or
- * unknown use. Neither covers incomplete discovery.
+ * The qla2xxx ports not in pp keep, or get, the initiator role: dual mode
+ * with their own qlini_mode left as it is. --apply refuses when one can't
+ * be discovered, or is a target now (module-wide disabled, its own
+ * qlini_mode disabled, or in fc-target-ports), which it would stop being.
+ * When the module changes to dual (dual_change), what is behind them, or
+ * that it is unknown, refuses too, unless --ack-in-use-dual accepts it;
+ * that never covers incomplete discovery. An fc_host whose port name or
+ * driver can't be read is an error in print mode too: -1, else 0.
  */
-static void check_siblings(struct prep_plan *pl, FILE *out,
-			   const struct prep_port *pp, int n,
-			   const char (*listed)[FAB_WWN_MAX], int n_listed)
+static int check_siblings(struct prep_plan *pl, FILE *out,
+			  const struct prep_port *pp, int n, int dual_change,
+			  const char *cur_ports, char *errbuf, size_t errlen)
 {
-	char		 p[PATHLEN], v[64], l[PATHLEN], list[512];
+	char		 p[PATHLEN], v[64], l[PATHLEN], list[512], why[256];
+	char		 reason[512];
 	DIR		*d;
 	struct dirent	*e;
 	struct prep_port q;
 	struct uses	*u;
 	ssize_t		 k;
-	int		 i, unknown, mine;
-	char		 why[256];
+	int		 i, unknown, ret = 0;
 
-	if (!pl || !pl->apply)
-		return;
 	if (prep_mkpath(p, "%s/class/fc_host", sysfs_root) || !(d = opendir(p))) {
-		refuse(pl, "cannot list %s/class/fc_host", sysfs_root);
-		return;
+		prep_set_err(errbuf, errlen, "cannot list %s/class/fc_host", sysfs_root);
+		return -1;
 	}
 	while ((e = readdir(d)) && !pl->refuse[0]) {
 		if (e->d_name[0] == '.')
@@ -912,17 +884,26 @@ static void check_siblings(struct prep_plan *pl, FILE *out,
 		    prep_mkpath(p, "%s/class/fc_host/%s/device/../driver",
 			   sysfs_root, e->d_name) ||
 		    (k = readlink(p, l, sizeof(l) - 1)) < 0) {
-			refuse(pl, "%s: cannot read its port name and driver",
-			       e->d_name);
+			prep_set_err(errbuf, errlen, "%s: cannot read its port name and driver, so whether it is a qla2xxx target now is unknown",
+				     e->d_name);
+			ret = -1;
 			break;
 		}
 		l[k] = '\0';
 		for (i = 0; i < n && strcmp(pp[i].wwn, q.wwn); i++)
 			;
-		if (strcmp(base(l), "qla2xxx") || i < n)
+		if (strcmp(base(l), "qla2xxx") || i < n || !pl->apply)
 			continue;
 		if (discover(&q, pl->refuse, sizeof(pl->refuse)))
 			break;
+		if (in_ports_file(cur_ports, q.wwn) ||
+		    fabric_qla2xxx.check_port(q.wwn, reason, sizeof(reason)) >= 0) {
+			refuse(pl, "%s (%s, PCI %s) is a target now and would become an initiator: name it with --port too, or stop using it as a target first",
+			       q.wwn, q.host, q.pci);
+			break;
+		}
+		if (!dual_change)
+			continue;
 		u = calloc(1, sizeof(*u));
 		if (!u) {
 			refuse(pl, "out of memory");
@@ -931,21 +912,11 @@ static void check_siblings(struct prep_plan *pl, FILE *out,
 		use_port(u, &q);
 		use_list(u, list, sizeof(list));
 		unknown = port_unknown(&q, u, why, sizeof(why));
-		mine = is_listed(q.wwn, listed, n_listed);
 		if (u->err[0])
 			refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 			       q.wwn, u->err);
 		else if (unknown < 0)
 			refuse(pl, "%s: %s, so what uses it is unknown", q.wwn, why);
-		else if (u->n && mine)
-			refuse(pl, "%s (%s, PCI %s) would become a target too, and %s sits behind it",
-			       q.wwn, q.host, q.pci, list);
-		else if (unknown && mine && !acked(pl, q.wwn))
-			refuse(pl, "%s (%s, PCI %s) would become a target too: %s, so what sits behind it is unknown; --ack-dedicated %s accepts it as dedicated to the target",
-			       q.wwn, q.host, q.pci, why, q.wwn);
-		else if (unknown && mine)
-			fprintf(out, "  --ack-dedicated: %s (%s, PCI %s): %s; accepted as dedicated\n",
-				q.wwn, q.host, q.pci, why);
 		else if (u->n && !pl->ack_dual)
 			refuse(pl, "%s (%s, PCI %s) would change to dual mode, and %s sits behind it; --ack-in-use-dual accepts that",
 			       q.wwn, q.host, q.pci, list);
@@ -961,6 +932,7 @@ static void check_siblings(struct prep_plan *pl, FILE *out,
 		free(u);
 	}
 	closedir(d);
+	return ret;
 }
 
 /*
@@ -1065,16 +1037,73 @@ static void check_qla_options(struct prep_plan *pl, FILE *out,
 	free(text);
 }
 
+/*
+ * Make path hold content, whole lines: "already set" when it does, else
+ * pre (a command, or NULL) and the lines that write it, recorded for
+ * --apply. 1 when it changes.
+ */
+static int put_content(struct prep_plan *pl, FILE *out, const char *path,
+		       const char *content, const char *pre)
+{
+	char	 p[PATHLEN], *cur = NULL, *copy, *line, *save = NULL;
+	int	 first = 1;
+
+	if (!prep_mkpath(p, "%s%s", fab_prep_root, path))
+		cur = read_all(p);
+	if (cur && !strcmp(cur, content)) {
+		fprintf(out, "    %s: already set\n", path);
+		free(cur);
+		return 0;
+	}
+	free(cur);
+	if (pre)
+		fprintf(out, "    %s\n", pre);
+	copy = strdup(content);
+	if (!copy) {
+		refuse(pl, "out of memory");
+		return 1;
+	}
+	for (line = strtok_r(copy, "\n", &save); line;
+	     line = strtok_r(NULL, "\n", &save), first = 0)
+		put_line(pl, out, path, !first, line);
+	free(copy);
+	return 1;
+}
+
+/* Whether the distribution installed the unit fc-target-mode runs from */
+static int tmode_unit_installed(void)
+{
+	static const char *const dirs[] = {
+		"/usr/lib/systemd/system", "/lib/systemd/system",
+	};
+	char	p[PATHLEN];
+	size_t	i;
+
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+		if (!prep_mkpath(p, "%s%s/" TMODE_UNIT, fab_prep_root, dirs[i]) &&
+		    !access(p, F_OK))
+			return 1;
+	return 0;
+}
+
+/*
+ * qla2xxx: the module always runs in dual mode, so ports fc-prepare doesn't
+ * list stay initiators, also qla2xxx HBAs added later; the listed ones go
+ * in FAB_FC_TARGET_PORTS, which mhvtl-fc-target-mode.service reads at each
+ * boot to set their own qlini_mode to disabled, by WWPN. That needs a
+ * per-host qlini_mode (qla_host_mode_cap()), known to exist: there is no
+ * module-wide disabled fallback.
+ */
 static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, int n,
-		       const char (*listed)[FAB_WWN_MAX], int n_listed,
 		       enum distro dist, const char *release, char *errbuf,
 		       size_t errlen)
 {
-	char	mode[32], hmode[32], p[PATHLEN], reason[512], sib[512];
-	char	nohost[64] = "";
-	int	rc;
-	int	i, any = 0, need = 0, host_only = 1, unlisted;
-	int	ready[FAB_MAX_FC_PORTS * 2];
+	char	 mode[32], hmode[32], p[PATHLEN], reason[512], nohost[64] = "";
+	char	 conf[160], *ports = NULL, *cur_ports = NULL;
+	size_t	 plen = 0;
+	FILE	*pf;
+	int	 rc, i, any = 0, need = 0, changed, tape;
+	int	 ready[FAB_MAX_FC_PORTS * 2];
 
 	for (i = 0; i < n; i++)
 		if (!strcmp(pp[i].driver, "qla2xxx"))
@@ -1107,56 +1136,63 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 		else
 			snprintf(state, sizeof(state), "qlini_mode=%s, %s",
 				 mode, ready[i] ? "ready" : "not a target");
+		if (!hmode[0] && !nohost[0])
+			snprintf(nohost, sizeof(nohost), "%s", pp[i].host);
 		print_port(pl, out, &pp[i], state, !ready[i]);
-		if (!ready[i]) {
-			need = 1;
-			if (strcmp(mode, "dual") || !hmode[0])
-				host_only = 0;
-			if (!hmode[0] && !nohost[0])
-				snprintf(nohost, sizeof(nohost), "%s", pp[i].host);
-		}
+		need |= !ready[i];
 	}
-	if (need && host_only) {
-		/* Dual already: only the ports' own mode */
-		fprintf(out, "  after each boot, before mhvtl-fabrics apply runs:\n");
-		for (i = 0; i < n; i++)
-			if (!strcmp(pp[i].driver, "qla2xxx") && !ready[i])
-				fprintf(out, "    echo disabled > /sys/class/scsi_host/%s/qlini_mode\n",
-					pp[i].host);
-	} else if (need) {
-		unlisted = unlisted_qla(listed, n_listed, sib, sizeof(sib),
-					errbuf, errlen);
-		if (unlisted < 0)
-			return -1;
-		/* Dual keeps sib initiator only if a port's own mode can differ */
-		if (unlisted && qla_host_mode_cap(mode, nohost, release, reason,
-						  sizeof(reason)) <= 0)
-			refuse(pl, "qlini_mode would change for %s too, not in fabrics.conf FC or --port, and dual mode can't be shown to keep it initiator: %s",
-			       sib, reason);
-		check_siblings(pl, out, pp, n, listed, n_listed);
-		check_qla_options(pl, out, unlisted ? "dual" : "disabled",
-				  kernel_at_least(release, 6, 19));
-		fprintf(out, "  module options:\n");
-		put_line(pl, out, QLA_CONF, 0, unlisted ?
-			 "options qla2xxx qlini_mode=dual" :
-			 "options qla2xxx qlini_mode=disabled");
-		if (kernel_at_least(release, 6, 19))
-			put_line(pl, out, QLA_CONF, 1,
-				 "options qla2xxx ql2xtgt_tape_enable=1");
-		fprintf(out, "  qla2xxx loads from the initrd: rebuild it and reboot:\n");
+	if (qla_host_mode_cap(mode, nohost, release, reason, sizeof(reason)) <= 0) {
+		fprintf(out, "  note: %s\n", reason);
+		refuse(pl, "%s; fc-prepare makes qla2xxx target ports with dual mode and their own qlini_mode",
+		       reason);
+	}
+	if (!prep_mkpath(p, "%s%s", fab_prep_root, FAB_FC_TARGET_PORTS))
+		cur_ports = read_all(p);
+	rc = check_siblings(pl, out, pp, n, strcmp(mode, "dual") != 0, cur_ports,
+			    errbuf, errlen);
+	free(cur_ports);
+	if (rc)
+		return -1;
+	tape = kernel_at_least(release, 6, 19);
+	check_qla_options(pl, out, "dual", tape);
+
+	snprintf(conf, sizeof(conf), "options qla2xxx qlini_mode=dual\n%s",
+		 tape ? "options qla2xxx ql2xtgt_tape_enable=1\n" : "");
+	pf = open_memstream(&ports, &plen);
+	if (!pf) {
+		prep_set_err(errbuf, errlen, "out of memory");
+		return -1;
+	}
+	fprintf(pf, "# Written by mhvtl-fabrics fc-prepare --apply: qla2xxx target ports\n");
+	for (i = 0; i < n; i++)
+		if (!strcmp(pp[i].driver, "qla2xxx"))
+			fprintf(pf, "%s\n", pp[i].wwn);
+	fclose(pf);
+
+	fprintf(out, "  module options: dual mode, so other qla2xxx ports stay initiators:\n");
+	changed = put_content(pl, out, QLA_CONF, conf, NULL);
+	fprintf(out, "  the ports mhvtl-fc-target-mode.service makes targets at each boot:\n");
+	put_content(pl, out, FAB_FC_TARGET_PORTS, ports, NULL);
+	free(ports);
+	fprintf(out, "  start it at boot:\n");
+	put_content(pl, out, TMODE_DROPIN, "[Unit]\nWants=" TMODE_UNIT "\n",
+		    "mkdir -p " TMODE_DROPIN_D);
+	if (pl && pl->apply && !tmode_unit_installed())
+		refuse(pl, TMODE_UNIT " is not installed (it comes with mhvtl-fabrics)");
+	/* Also when only the initrd lacks the options: the module isn't dual */
+	changed |= strcmp(mode, "dual") != 0;
+	if (changed) {
+		fprintf(out, "  qla2xxx loads from the initrd: rebuild it:\n");
 		print_initrd(pl, out, dist);
-		if (unlisted) {
-			fprintf(out, "  dual, because %s must stay initiator (not in fabrics.conf FC or --port); after each boot, before mhvtl-fabrics apply runs:\n",
-				sib);
-			for (i = 0; i < n; i++)
-				if (!strcmp(pp[i].driver, "qla2xxx") && !ready[i])
-					fprintf(out, "    echo disabled > /sys/class/scsi_host/%s/qlini_mode\n",
-						pp[i].host);
-		}
 	}
+	if (changed)
+		fprintf(out, "  then reboot: qla2xxx loads in dual mode with these options, and mhvtl-fc-target-mode.service turns initiator mode off on the ports listed\n");
+	else if (need)
+		fprintf(out, "  then reboot, or now (each port it changes resets):\n"
+			"    mhvtl-fabrics fc-target-mode\n");
 	/* Not built for this kernel: a note says so at the end */
 	rc = module_path(release, "tcm_qla2xxx", reason, sizeof(reason));
-	if (need && !host_only && rc)
+	if ((need || changed) && rc)
 		refuse(pl, rc < 0 ? "cannot read modules.dep of kernel %s" :
 		       "tcm_qla2xxx is not built for kernel %s: the ports would be neither initiator nor target",
 		       release);
@@ -1462,8 +1498,13 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 	if (!prep_mkpath(p, "%s/proc/self/mounts", fab_prep_root))
 		mounts = read_all(p);
 
-	if (prepare_qla(pl, buf, pp, n, listed, n_listed, dist, pl->release,
-			errbuf, errlen))
+	/*
+	 * listed (the FC record and --port) no longer changes the plan: qla2xxx
+	 * ports not in ports stay initiators under dual mode
+	 */
+	(void)listed;
+	(void)n_listed;
+	if (prepare_qla(pl, buf, pp, n, dist, pl->release, errbuf, errlen))
 		ret = 2;
 	if (!ret)
 		prepare_efct(pl, buf, pp, n, dist, pl->release);
