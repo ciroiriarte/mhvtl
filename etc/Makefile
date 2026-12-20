@@ -29,7 +29,8 @@ SERVICES = $(patsubst %.in,%,$(wildcard *.service.in))
 # The TCMU handler is only built with TCMU set (see usr/Makefile), so its unit
 # would otherwise point at a daemon that was never installed.
 ifndef TCMU
-SERVICES := $(filter-out mhvtl-tcmu-handler.service mhvtl-fabrics.service,$(SERVICES))
+SERVICES := $(filter-out mhvtl-tcmu-handler.service mhvtl-fabrics.service \
+			  mhvtl-fc-target-mode.service,$(SERVICES))
 endif
 MHVTL_TARGET = mhvtl.target
 

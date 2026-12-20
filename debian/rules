@@ -113,5 +113,8 @@ override_dh_installsystemd:
 	dh_installsystemd -p mhvtl --no-start mhvtl.target
 	# vtltape@/vtllibrary@ and mhvtl.target pull these in with Wants=, so
 	# they need no enabling; both do nothing unless MHVTL_BACKEND=tcmu.
+	# mhvtl-fc-target-mode.service is pulled in by the sysinit.target
+	# drop-in mhvtl-fabrics fc-prepare --apply writes.
 	dh_installsystemd -p mhvtl-tcmu --no-enable --no-start \
-		mhvtl-tcmu-handler.service mhvtl-fabrics.service
+		mhvtl-tcmu-handler.service mhvtl-fabrics.service \
+		mhvtl-fc-target-mode.service

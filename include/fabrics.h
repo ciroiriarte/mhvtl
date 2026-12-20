@@ -413,6 +413,22 @@ int fab_qla_host_mode(const char *path, char *mode, size_t len);
 /* ---- fc-prepare (usr/fabrics_prep.c) ---- */
 
 /*
+ * The qla2xxx ports fc-prepare --apply makes targets, one WWPN a line;
+ * fc-target-mode reads it at boot (under fab_prep_root in tests)
+ */
+#define FAB_FC_TARGET_PORTS	"/etc/mhvtl/fc-target-ports"
+
+/*
+ * fc-target-mode (usr/fabrics_tmode.c): wait up to wait_ms for qla2xxx
+ * and the ports of FAB_FC_TARGET_PORTS, then set each one's own
+ * qlini_mode to disabled unless it is already, read it back and wait as
+ * long for its link. Logs to out. 0 every port is a target; 1 not.
+ * fab_tmode_hook (tests) sees "wait", "written:<host>", "settle:<host>".
+ */
+int fab_fc_target_mode(FILE *out, int wait_ms);
+extern void (*fab_tmode_hook)(const char *point);
+
+/*
  * Root under which fc-prepare reads /etc/os-release, /lib/modules and
  * /proc/self/mounts; "" normally, tests change it
  */

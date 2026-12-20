@@ -111,7 +111,7 @@ test_log_volstat: test_log_volstat.c acutest.h
 	$(CC) $(CFLAGS) $(IFLAGS) -o $@ $<
 
 FABRICS_SRC = ../usr/fabrics_conf.c ../usr/fabrics_cfs.c ../usr/fabrics_nft.c \
-	../usr/fabrics_prep.c ../usr/fabrics_prep_txn.c
+	../usr/fabrics_prep.c ../usr/fabrics_prep_txn.c ../usr/fabrics_tmode.c
 test_fabrics: test_fabrics.c acutest.h $(FABRICS_SRC) ../include/fabrics.h ../include/fabrics_prep.h
 	$(CC) $(CFLAGS) $(IFLAGS) -o $@ test_fabrics.c $(FABRICS_SRC)
 

@@ -244,28 +244,28 @@ fi
 
 %pre -n mhvtl-tcmu
 %if 0%{?suse_version}
-%service_add_pre mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%service_add_pre mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %endif
 
 %post -n mhvtl-tcmu
 %if 0%{?suse_version}
-%service_add_post mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%service_add_post mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %else
-%systemd_post mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%systemd_post mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %endif
 
 %preun -n mhvtl-tcmu
 %if 0%{?suse_version}
-%service_del_preun mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%service_del_preun mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %else
-%systemd_preun mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%systemd_preun mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %endif
 
 %postun -n mhvtl-tcmu
 %if 0%{?suse_version}
-%service_del_postun mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%service_del_postun mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %else
-%systemd_postun mhvtl-tcmu-handler.service mhvtl-fabrics.service
+%systemd_postun mhvtl-tcmu-handler.service mhvtl-fabrics.service mhvtl-fc-target-mode.service
 %endif
 
 %preun -n mhvtl-dkms
@@ -486,6 +486,8 @@ sed -i 's/^PACKAGE_VERSION=.*/PACKAGE_VERSION="%{dkms_version}"/' \
 %{_libexecdir}/mhvtl/mhvtl_tcmu_handler
 %{_unitdir}/mhvtl-tcmu-handler.service
 %{_unitdir}/mhvtl-fabrics.service
+# Never enabled: fc-prepare --apply pulls it in with a sysinit.target drop-in
+%{_unitdir}/mhvtl-fc-target-mode.service
 # A sample only: mhvtl-fabrics.service does nothing until the administrator
 # writes /etc/mhvtl/fabrics.conf, which names the initiators allowed in.
 %{_datadir}/mhvtl/fabrics.conf.sample

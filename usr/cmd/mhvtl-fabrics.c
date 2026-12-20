@@ -39,11 +39,12 @@ static void usage(const char *prog)
 		"          check|apply|remove|status|adopt wwpn|\n"
 		"          fc-prepare [--apply [--ack-dedicated wwpn]...\n"
 		"                     [--ack-in-use-dual]] [--port wwpn]...|\n"
-		"          fc-prepare --recover\n"
+		"          fc-prepare --recover|fc-target-mode\n"
 		"  -c FILE  fabric configuration (default " MHVTL_CONFIG_PATH "/fabrics.conf)\n"
 		"  -d FILE  device configuration (default " MHVTL_CONFIG_PATH "/device.conf)\n"
 		"  -w SECS  apply: wait this long for the TCMU backstores\n"
-		"           (default 3 s per LUN, at least 60)\n"
+		"           (default 3 s per LUN, at least 60); fc-target-mode:\n"
+		"           for the ports, then for each link (default 60)\n"
 		"  -f       apply: remove or move LUNs even if that drops\n"
 		"           persistent reservation registrations\n"
 		"  --fence-timeout SECS\n"
@@ -563,6 +564,10 @@ int main(int argc, char *argv[])
 			fprintf(stderr, "adopt failed: %s\n", err);
 			ret = 1;
 		}
+	} else if (!strcmp(cmd, "fc-target-mode")) {
+		/* Run by mhvtl-fc-target-mode.service at boot; logs to the journal */
+		ret = fab_fc_target_mode(stdout,
+					 (fab_wait_seconds < 0 ? 60 : fab_wait_seconds) * 1000);
 	} else if (!strcmp(cmd, "fc-prepare") && recover) {
 		ret = fab_fc_prepare_recover(stdout, err, sizeof(err));
 		if (ret)

@@ -5,5 +5,6 @@ usr/share/mhvtl/qla2xxx-target.conf.sample
 usr/share/mhvtl/efct-target.rules.sample
 ${env:MHVTL_UNITDIR}/mhvtl-tcmu-handler.service
 ${env:MHVTL_UNITDIR}/mhvtl-fabrics.service
+${env:MHVTL_UNITDIR}/mhvtl-fc-target-mode.service
 usr/share/man/man1/mhvtl-fabrics.1
 usr/share/man/man5/fabrics.conf.5
