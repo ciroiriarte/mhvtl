@@ -68,6 +68,12 @@ void prep_set_err(char *errbuf, size_t errlen, const char *fmt, ...)
 int prep_mkpath(char *buf, const char *fmt, ...)
 	__attribute__((format(printf, 2, 3)));
 
+/*
+ * A line of FAB_FC_TARGET_PORTS (len bytes): 1 and its WWPN in wwn, 0 a
+ * blank or comment line, -1 not a WWPN
+ */
+int prep_ports_line(const char *line, size_t len, char *wwn);
+
 /* print mode: a warning when an --apply transaction is unfinished */
 void prep_txn_warn(FILE *out);
 

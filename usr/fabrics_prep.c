@@ -845,18 +845,41 @@ static int qla_host_mode_cap(const char *mode, const char *nohost,
 }
 
 
+/*
+ * One line of fc-target-ports, len bytes of line (no newline needed):
+ * the first word, after leading blanks, is the WWPN; a blank line or a #
+ * comment has none. fc-target-mode reads the file with this too, so
+ * fc-prepare sees the ports it would switch. 1 and wwn set, 0 none, -1
+ * not a WWPN.
+ */
+int prep_ports_line(const char *line, size_t len, char *wwn)
+{
+	char	 w[128];
+	size_t	 k;
+
+	while (len && (*line == ' ' || *line == '\t')) {
+		line++;
+		len--;
+	}
+	for (k = 0; k < len && !strchr(" \t\r\n", line[k]); k++)
+		;
+	if (!k || line[0] == '#')
+		return 0;
+	snprintf(w, sizeof(w), "%.*s", (int)(k < sizeof(w) - 1 ? k : sizeof(w) - 1),
+		 line);
+	return k < sizeof(w) && !fab_fc_wwn(w, wwn) ? 1 : -1;
+}
+
 /* Whether the WWPN list text (fc-target-ports) names wwn */
 static int in_ports_file(const char *text, const char *wwn)
 {
-	char		 w[FAB_WWN_MAX], line[128];
+	char		 w[FAB_WWN_MAX];
 	const char	*l, *nl;
-	size_t		 k;
 
 	for (l = text; l && *l; l = nl ? nl + 1 : NULL) {
 		nl = strchr(l, '\n');
-		k = nl ? (size_t)(nl - l) : strlen(l);
-		snprintf(line, sizeof(line), "%.*s", (int)(k < 127 ? k : 127), l);
-		if (line[0] != '#' && !fab_fc_wwn(line, w) && !strcmp(w, wwn))
+		if (prep_ports_line(l, nl ? (size_t)(nl - l) : strlen(l), w) == 1 &&
+		    !strcmp(w, wwn))
 			return 1;
 	}
 	return 0;
@@ -963,16 +986,13 @@ static void check_absent_listed(struct prep_plan *pl, FILE *out,
 				const struct prep_port *pp, int n,
 				const char *cur_ports)
 {
-	char		 w[FAB_WWN_MAX], line[128], host[64];
+	char		 w[FAB_WWN_MAX], host[64];
 	const char	*l, *nl;
-	size_t		 k;
 	int		 i;
 
 	for (l = cur_ports; l && *l; l = nl ? nl + 1 : NULL) {
 		nl = strchr(l, '\n');
-		k = nl ? (size_t)(nl - l) : strlen(l);
-		snprintf(line, sizeof(line), "%.*s", (int)(k < 127 ? k : 127), l);
-		if (line[0] == '#' || fab_fc_wwn(line, w))
+		if (prep_ports_line(l, nl ? (size_t)(nl - l) : strlen(l), w) != 1)
 			continue;
 		for (i = 0; i < n && strcmp(pp[i].wwn, w); i++)
 			;

@@ -5157,6 +5157,12 @@ void test_prep_absent_listed(void)
 	TEST_CHECK(holds(PORTS_FILE, PORTS_HDR FC_I1 "\n" FC_B "\n") &&
 		   holds(QLA_CONF, NULL) && holds(MANIFEST, NULL) &&
 		   count_named(".mhvtl-bak.") == 0);
+	/* Read as fc-target-mode reads it: blanks, CRLF, a trailing comment */
+	put_file(PORTS_FILE, PORTS_HDR "  " FC_I1 "\t# old HBA\r\n" FC_B "\n");
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, FC_I1 " is in /etc/mhvtl/fc-target-ports, but no FC host has it now") != NULL,
+		    "%s", err);
+	free(out);
 	put_file(PORTS_FILE, PORTS_HDR FC_B "\n");
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
 	free(out);
@@ -5687,6 +5693,11 @@ void test_prep_apply_metadata(void)
 	snprintf(q, sizeof(q), "%s/" MODULES ".mhvtl-bak.T1", root);
 	TEST_CHECK(stat(q, &st) == 0 && st.st_mtim.tv_sec == old[1].tv_sec &&
 		   (st.st_mode & 07777) == 02640);
+	if (sel) {
+		snprintf(q, sizeof(q), "%s/" MODULES ".mhvtl-bak.T1", root);
+		k = lgetxattr(q, "security.selinux", got, sizeof(got));
+		TEST_CHECK(k > 0 && !strcmp(got, ctx));
+	}
 	snprintf(q, sizeof(q), "%s/" INITRD ".mhvtl-bak.T1", root);
 	TEST_CHECK(stat(q, &st) == 0 && st.st_mtim.tv_sec == old[1].tv_sec);
 	apply_teardown();
@@ -6486,6 +6497,7 @@ static int	 tmode_abort_after;	/* reset counted, Offline after settles */
 static int	 tmode_online_after;	/* reset over (Linkdown) after settles */
 static int	 tmode_written_at;	/* tmode_waits when host7 was written */
 static int	 tmode_late_after;	/* host9 (FC_I1) shows after waits */
+static int	 tmode_retry_after;	/* a failed abort retried after settles */
 
 static void tmode_hook(const char *at)
 {
@@ -6495,7 +6507,7 @@ static void tmode_hook(const char *at)
 		fake_fc_host("host9", FC_I1, "qla2xxx");
 		put_file("sys/class/scsi_host/host9/qlini_mode",
 			 "Supported options: enabled | disabled | dual | exclusive\n"
-			 "Current selection: enabled\n");
+			 "Current selection: dual\n");
 		put_file("sys/class/scsi_host/host9/active_mode", "Initiator\n");
 	}
 	if (!strcmp(at, "written:host7")) {
@@ -6517,6 +6529,12 @@ static void tmode_hook(const char *at)
 	}
 	if (tmode_settles == tmode_online_after)
 		put_file(HOST7_STATE, "Linkdown\n");
+	if (tmode_settles == tmode_retry_after) {	/* the DPC retries */
+		put_file(HOST7_ABORTS, "2\n");
+		put_file(HOST7_STATE, "Offline\n");
+	}
+	if (tmode_retry_after && tmode_settles == tmode_retry_after + 3)
+		put_file(HOST7_STATE, "Linkdown\n");
 }
 
 /*
@@ -6525,7 +6543,7 @@ static void tmode_hook(const char *at)
  */
 static void tmode_fixture(void)
 {
-	prep_qla("dual\n", "enabled", OS_DEBIAN);
+	prep_qla("dual\n", "dual", OS_DEBIAN);
 	put_file(HOST7_ACTIVE, "Initiator\n");
 	put_file(HOST7_ABORTS, "0\n");
 	fake_fc_host("host8", FC_C, "qla2xxx");
@@ -6536,7 +6554,7 @@ static void tmode_fixture(void)
 	tmode_waits = tmode_settles = tmode_writes = 0;
 	tmode_after_write[0] = '\0';
 	tmode_name_after = tmode_reset = tmode_abort_after = 0;
-	tmode_online_after = tmode_late_after = 0;
+	tmode_online_after = tmode_late_after = tmode_retry_after = 0;
 	tmode_written_at = -1;
 }
 
@@ -6570,7 +6588,7 @@ void test_tmode_set(void)
 
 	tmode_fixture();
 	TEST_CHECK(tmode_run(5000, &out) == 0);
-	TEST_CHECK_(strstr(out, "fc-target-mode: " FC_B " (host7): qlini_mode enabled -> disabled; no ISP reset now (active_mode Initiator): initiator mode ends when mhvtl-fabrics enables its target\n") != NULL,
+	TEST_CHECK_(strstr(out, "fc-target-mode: " FC_B " (host7): qlini_mode dual -> disabled; no ISP reset now (active_mode Initiator): initiator mode ends when mhvtl-fabrics enables its target\n") != NULL,
 		    "%s", out);
 	free(out);
 	TEST_CHECK(holds(HOST7_MODE, "disabled\n"));
@@ -6591,8 +6609,8 @@ void test_tmode_set(void)
  * active_mode with Target: the write resets the ISP later (DPC thread).
  * port_state still reads the old Online right after the write, as on VM
  * 159: not taken as done. Waited for until total_isp_aborts went up and
- * the host is back from Offline, Linkdown being fine (no link until the
- * target is enabled).
+ * the host stayed back from Offline for 2 s, Linkdown being fine (no link
+ * until the target is enabled).
  */
 void test_tmode_reset(void)
 {
@@ -6604,19 +6622,50 @@ void test_tmode_reset(void)
 	tmode_abort_after = 3;
 	tmode_online_after = 6;
 	TEST_CHECK(tmode_run(5000, &out) == 0);
-	TEST_CHECK_(strstr(out, "fc-target-mode: " FC_B " (host7): qlini_mode enabled -> disabled; ISP reset done after ") &&
+	TEST_CHECK_(strstr(out, "fc-target-mode: " FC_B " (host7): qlini_mode dual -> disabled; ISP reset done after ") &&
 		    strstr(out, " s (total_isp_aborts 0 -> 1, port_state Linkdown)\n"),
 		    "%s", out);
 	free(out);
-	/* Counted at 3, Offline until 6, then stable for one more look */
-	TEST_CHECK_(tmode_settles == 6, "settles %d", tmode_settles);
+	/* Counted at 3, Offline until 6, then 2 s quiet */
+	TEST_CHECK_(tmode_settles > 6 + 15, "settles %d", tmode_settles);
+	tmode_teardown();
+
+	/*
+	 * From enabled the write resets although active_mode stays
+	 * Initiator (qla_set_ini_mode(): enabled -> disabled, no set_mode)
+	 */
+	tmode_fixture();
+	put_file(HOST7_MODE, "Supported options: enabled | disabled | dual | exclusive\n"
+		 "Current selection: enabled\n");
+	tmode_abort_after = 2;
+	tmode_online_after = 3;
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	TEST_CHECK_(strstr(out, FC_B " (host7): qlini_mode enabled -> disabled; ISP reset done after ") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(holds(HOST7_ACTIVE, "Initiator\n"));
+	tmode_teardown();
+
+	/*
+	 * The first abort fails: the host is online again (Linkdown) while
+	 * the DPC retries a second later; not done until the retry is over
+	 */
+	tmode_fixture();
+	tmode_reset = 1;
+	tmode_abort_after = 2;
+	tmode_online_after = 3;
+	tmode_retry_after = 10;
+	TEST_CHECK(tmode_run(8000, &out) == 0);
+	TEST_CHECK_(strstr(out, " s (total_isp_aborts 0 -> 2, port_state Linkdown)\n") != NULL,
+		    "%s", out);
+	free(out);
 	tmode_teardown();
 
 	/* The reset never starts: exit 1 after the wait */
 	tmode_fixture();
 	tmode_reset = 1;
 	TEST_CHECK(tmode_run(300, &out) == 1);
-	TEST_CHECK_(strstr(out, FC_B " (host7): qlini_mode enabled -> disabled, but the ISP reset did not start after 0 s (total_isp_aborts 0 -> 0, port_state Online)\n") != NULL,
+	TEST_CHECK_(strstr(out, FC_B " (host7): qlini_mode dual -> disabled, but the ISP reset did not start after 0 s (total_isp_aborts 0 -> 0, port_state Online)\n") != NULL,
 		    "%s", out);
 	free(out);
 	TEST_CHECK(holds(HOST7_MODE, "disabled\n"));
@@ -6627,7 +6676,7 @@ void test_tmode_reset(void)
 	tmode_reset = 1;
 	tmode_abort_after = 1;
 	TEST_CHECK(tmode_run(300, &out) == 1);
-	TEST_CHECK_(strstr(out, FC_B " (host7): qlini_mode enabled -> disabled, but the ISP reset did not finish after 0 s (total_isp_aborts 0 -> 1, port_state Offline)\n") != NULL,
+	TEST_CHECK_(strstr(out, FC_B " (host7): qlini_mode dual -> disabled, but the ISP reset did not finish after 0 s (total_isp_aborts 0 -> 1, port_state Offline)\n") != NULL,
 		    "%s", out);
 	free(out);
 	tmode_teardown();
@@ -6783,6 +6832,11 @@ void test_tmode_errors(void)
 	TEST_CHECK_(strstr(out, "fc-target-ports line 4: not a WWPN\n") != NULL, "%s", out);
 	free(out);
 	TEST_CHECK(tmode_writes == 0);
+	/* Blanks, CRLF, a trailing comment: the first word is the WWPN */
+	put_file(PORTS_FILE, PORTS_HDR "  " FC_B "\t# QLE p1\r\n");
+	TEST_CHECK(tmode_run(300, &out) == 0);
+	free(out);
+	TEST_CHECK(tmode_writes == 1 && holds(HOST7_MODE, "disabled\n"));
 	/* Only comments: nothing to do */
 	put_file(PORTS_FILE, PORTS_HDR);
 	TEST_CHECK(tmode_run(300, &out) == 0);

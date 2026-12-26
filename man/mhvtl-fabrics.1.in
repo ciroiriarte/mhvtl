@@ -217,16 +217,18 @@ for that); at the end of the wait it handles the ports found even if a
 host still has no name. For each listed port it reads
 \fI/sys/class/scsi_host/host\fIN\fI/qlini_mode\fR: already
 \fBdisabled\fR is left alone; otherwise it writes \fBdisabled\fR and
-reads it back. The write resets the port's adapter only when the host's
-\fBactive_mode\fR already has \fBTarget\fR (it then reads
-\fBTarget\fR): it waits up to \fB\-w\fR seconds until
-\fBtotal_isp_aborts\fR has gone up and the reset is over (the count
-unchanged and \fBport_state\fR no longer \fBOffline\fR), and logs how
-long it took; a reset that doesn't start or finish is an error. Not for
-\fBOnline\fR: the port has no link until \fBapply\fR enables its
-target. With \fBactive_mode\fR \fBInitiator\fR, as at boot,
-\fBqla2xxx\fR only records the mode, and the port stays an initiator
-until \fBapply\fR enables its target, which resets the adapter. Hosts
+reads it back. The write resets the port's adapter from \fBenabled\fR,
+and from \fBdual\fR when the host's \fBactive_mode\fR already has
+\fBTarget\fR (or can't be read): it waits up to \fB\-w\fR seconds
+until \fBtotal_isp_aborts\fR has gone up and the reset is over (for 2
+seconds the count unchanged and \fBport_state\fR not \fBOffline\fR,
+so a failed attempt the driver retries is not taken for the end), and
+logs how long it took; a reset that doesn't start or finish is an error.
+Not for \fBOnline\fR: the port has no link until \fBapply\fR enables
+its target. From \fBdual\fR with \fBactive_mode\fR \fBInitiator\fR,
+as at boot, or from \fBexclusive\fR, \fBqla2xxx\fR only records the
+mode, and the port stays an initiator until \fBapply\fR enables its
+target, which resets the adapter. Hosts
 not listed are never touched. A listed port not found, a missing,
 unreadable or unwritable attribute, or a read-back mismatch is logged
 and the exit status is 1, after the other ports were handled; running it
@@ -591,7 +593,8 @@ beside it; see \fBFC-PREPARE TRANSACTION\fR.
 .TP
 .I /etc/mhvtl/fc-target-ports
 The \fBqla2xxx\fR ports \fBfc-target-mode\fR makes targets, one WWPN a
-line, \fB#\fR comments; written by \fBfc-prepare \-\-apply\fR.
+line (the first word of the line, after leading blanks), \fB#\fR
+comments; written by \fBfc-prepare \-\-apply\fR.
 .SH NOTES
 \fBmhvtl-fabrics.service\fR runs \fBapply\fR after \fBmhvtl.target\fR is up
 and \fBremove\fR before it stops. It is also part of

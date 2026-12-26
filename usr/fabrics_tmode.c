@@ -51,10 +51,11 @@ static long long now_ms(void)
 /* The WWPNs of the ports file: how many, or -1 with the reason logged */
 static int read_ports(FILE *out, char (*wwn)[FAB_WWN_MAX], int max)
 {
-	char	 p[PATHLEN], *line = NULL, *s;
+	char	 p[PATHLEN], *line = NULL, w[FAB_WWN_MAX];
 	size_t	 cap = 0;
+	ssize_t	 k;
 	FILE	*fp;
-	int	 n = 0, ln = 0, bad = 0;
+	int	 n = 0, ln = 0, bad = 0, r;
 
 	if (prep_mkpath(p, "%s%s", fab_prep_root, FAB_FC_TARGET_PORTS))
 		return -1;
@@ -64,13 +65,14 @@ static int read_ports(FILE *out, char (*wwn)[FAB_WWN_MAX], int max)
 			strerror(errno));
 		return -1;
 	}
-	while (!bad && getline(&line, &cap, fp) > 0) {
+	while (!bad && (k = getline(&line, &cap, fp)) > 0) {
 		ln++;
-		s = line + strspn(line, " \t");
-		s[strcspn(s, " \t\r\n")] = '\0';
-		if (!*s || *s == '#')
+		r = prep_ports_line(line, k, w);
+		if (!r)
 			continue;
-		if (n == max || fab_fc_wwn(s, wwn[n])) {
+		if (n < max && r > 0)
+			snprintf(wwn[n], FAB_WWN_MAX, "%s", w);
+		if (n == max || r < 0) {
 			fprintf(out, "fc-target-mode: %s line %d: %s\n", p, ln,
 				n == max ? "too many ports" : "not a WWPN");
 			bad = 1;
@@ -137,31 +139,41 @@ static long long isp_aborts(const char *host)
 }
 
 /*
+ * How long a finished reset must stay finished: a failed abort sets the
+ * host online again and leaves the retry to the DPC thread, which
+ * qla2x00_timer() wakes every WATCH_INTERVAL (1 s) while
+ * ISP_ABORT_NEEDED is set (qla2x00_abort_isp() in qla_init.c,
+ * qla2x00_do_dpc() in qla_os.c); the retry counts another abort
+ */
+#define RESET_QUIET_MS	2000
+
+/*
  * Set the port of host to target only: 0, or -1 with the reason logged.
  *
  * The write doesn't always reset the ISP. qla_set_ini_mode()
- * (drivers/scsi/qla2xxx/qla_attr.c) resets it (ISP_ABORT_NEEDED, run
- * later by the DPC thread) only when the host's active_mode already has
- * Target, and then sets active_mode to Target; with active_mode
- * Initiator alone it only records the mode ("Mode is set. No action
- * taken"), and initiator mode ends when tcm_qla2xxx enables the target
- * (qlt_enable_vha() in qla_target.c resets the ISP and waits for it).
- * Which one happened shows in active_mode after the write. For a reset,
- * wait until total_isp_aborts has gone up (qla2x00_abort_isp_cleanup()
- * counts it and takes the host offline) and the reset is over: the
- * count unchanged since the last look and port_state no longer Offline
- * (qla2x00_get_host_port_state() reports Offline until
- * qla2x00_abort_isp() sets the host online again). Not for Online: a
- * port with initiator mode off has no link until its target is enabled,
- * and mhvtl-fabrics apply waits for that link itself.
+ * (drivers/scsi/qla2xxx/qla_attr.c) schedules a reset (ISP_ABORT_NEEDED,
+ * run later by the DPC thread) from enabled always, and from dual only
+ * when the host's active_mode already has Target (then setting
+ * active_mode to Target); from dual with active_mode Initiator alone it
+ * only records the mode ("Mode is set. No action taken"), and initiator
+ * mode ends when tcm_qla2xxx enables the target (qlt_enable_vha() in
+ * qla_target.c resets the ISP and waits for it). From exclusive it
+ * resets only for an exchange offload change, which this doesn't make.
+ * For a reset, wait until total_isp_aborts has gone up
+ * (qla2x00_abort_isp_cleanup() counts it and takes the host offline)
+ * and the reset is over: for RESET_QUIET_MS the count unchanged and
+ * port_state not Offline (qla2x00_get_host_port_state() reports Offline
+ * until qla2x00_abort_isp() sets the host online again). Not for Online:
+ * a port with initiator mode off has no link until its target is
+ * enabled, and mhvtl-fabrics apply waits for that link itself.
  */
 static int set_disabled(FILE *out, const char *wwn, const char *host,
 			int settle_ms)
 {
 	char		 p[PATHLEN], q[PATHLEN], mode[32], state[64] = "";
 	char		 active[64] = "";
-	long long	 t0, end, before, now = -1, last = -1;
-	int		 fd, r;
+	long long	 t0, end, before, now = -1, last = -1, quiet = -1;
+	int		 fd, r, reset;
 
 	if (prep_mkpath(p, "%s/class/scsi_host/%s/qlini_mode", sysfs_root, host))
 		return -1;
@@ -196,9 +208,16 @@ static int set_disabled(FILE *out, const char *wwn, const char *host,
 			wwn, host, p, fab_qla_host_mode(p, q, sizeof(q)) ? "nothing" : q);
 		return -1;
 	}
-	/* Unreadable counts as Target: wait for a reset rather than miss one */
-	if (!host_attr(host, "active_mode", active, sizeof(active)) &&
-	    !strstr(active, "Target")) {
+	/*
+	 * active_mode after the write; unreadable counts as Target: wait for
+	 * a reset rather than miss one
+	 */
+	if (host_attr(host, "active_mode", active, sizeof(active)))
+		snprintf(active, sizeof(active), "unreadable");
+	reset = !strcmp(mode, "enabled") ||
+		(strcmp(mode, "exclusive") &&
+		 (strstr(active, "Target") || !strcmp(active, "unreadable")));
+	if (!reset) {
 		fprintf(out, "fc-target-mode: %s (%s): qlini_mode %s -> disabled; no ISP reset now (active_mode %s): initiator mode ends when mhvtl-fabrics enables its target\n",
 			wwn, host, mode, active);
 		return 0;
@@ -216,8 +235,14 @@ static int set_disabled(FILE *out, const char *wwn, const char *host,
 				host) || fab_read(q, state, sizeof(state)))
 			state[0] = '\0';
 		if (now > before && now == last && state[0] &&
-		    strcmp(state, "Offline"))
-			break;
+		    strcmp(state, "Offline")) {
+			if (quiet < 0)
+				quiet = now_ms();
+			if (now_ms() - quiet >= RESET_QUIET_MS)
+				break;
+		} else {
+			quiet = -1;
+		}
 		if (now_ms() >= end) {
 			fprintf(out, "fc-target-mode: %s (%s): qlini_mode %s -> disabled, but the ISP reset %s after %d s (total_isp_aborts %lld -> %lld, port_state %s)\n",
 				wwn, host, mode, now > before ?
