@@ -6446,11 +6446,19 @@ static int	 tmode_reset;		/* the write resets host7's ISP: */
 static int	 tmode_abort_after;	/* reset counted, Offline after settles */
 static int	 tmode_online_after;	/* reset over (Linkdown) after settles */
 static int	 tmode_written_at;	/* tmode_waits when host7 was written */
+static int	 tmode_late_after;	/* host9 (FC_I1) shows after waits */
 
 static void tmode_hook(const char *at)
 {
 	if (!strcmp(at, "wait") && ++tmode_waits == tmode_name_after)
 		put_file(HOST7_NAME, "0x200134800d2051a9\n");
+	if (!strcmp(at, "wait") && tmode_waits == tmode_late_after) {
+		fake_fc_host("host9", FC_I1, "qla2xxx");
+		put_file("sys/class/scsi_host/host9/qlini_mode",
+			 "Supported options: enabled | disabled | dual | exclusive\n"
+			 "Current selection: enabled\n");
+		put_file("sys/class/scsi_host/host9/active_mode", "Initiator\n");
+	}
 	if (!strcmp(at, "written:host7")) {
 		tmode_written_at = tmode_waits;
 		if (tmode_reset)	/* as qla_set_ini_mode() and qlt_set_mode() */
@@ -6489,7 +6497,7 @@ static void tmode_fixture(void)
 	tmode_waits = tmode_settles = tmode_writes = 0;
 	tmode_after_write[0] = '\0';
 	tmode_name_after = tmode_reset = tmode_abort_after = 0;
-	tmode_online_after = 0;
+	tmode_online_after = tmode_late_after = 0;
 	tmode_written_at = -1;
 }
 
@@ -6649,6 +6657,24 @@ void test_tmode_wait_name(void)
 		    "%s", out);
 	free(out);
 	TEST_CHECK(tmode_waits > 0 && holds(HOST7_MODE, "disabled\n"));
+	TEST_CHECK_(tmode_written_at == 0, "host7 written after %d waits",
+		    tmode_written_at);
+	tmode_teardown();
+
+	/*
+	 * One listed port shows late: the present one is switched before
+	 * any wait, not after the late one (VM 159: 60 s as an initiator)
+	 */
+	tmode_fixture();
+	put_file(PORTS_FILE, PORTS_HDR FC_I1 "\n" FC_B "\n");
+	tmode_late_after = 5;
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	TEST_MSG("%s", out);
+	free(out);
+	TEST_CHECK_(tmode_written_at == 0, "host7 written after %d waits",
+		    tmode_written_at);
+	TEST_CHECK(tmode_waits == 5 && tmode_writes == 2 &&
+		   holds("sys/class/scsi_host/host9/qlini_mode", "disabled\n"));
 	tmode_teardown();
 
 	/* qla2xxx never loads */

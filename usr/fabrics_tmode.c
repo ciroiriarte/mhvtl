@@ -234,12 +234,21 @@ static int set_disabled(FILE *out, const char *wwn, const char *host,
 	return 0;
 }
 
+/*
+ * Each listed port is switched as soon as it is there and qla2xxx has
+ * named every host (qla_settled()); only the missing ones are waited
+ * for, so one missing port doesn't hold up the others (on VM 159 a dead
+ * port delayed the write to a present one by the whole 60 s). At the end
+ * of the wait, ports found are switched even if some host still has no
+ * name; a port never found is logged and makes the exit status 1.
+ */
 int fab_fc_target_mode(FILE *out, int wait_ms)
 {
 	char		 wwn[FAB_MAX_FC_PORTS * 2][FAB_WWN_MAX], host[64];
 	char		 mode[32];
+	int		 done[FAB_MAX_FC_PORTS * 2] = { 0 };
 	long long	 end = now_ms() + wait_ms;
-	int		 i, n, ret = 0, found;
+	int		 i, n, ret = 0, left, last = 0, settled;
 
 	n = read_ports(out, wwn, FAB_MAX_FC_PORTS * 2);
 	if (n < 0)
@@ -248,34 +257,39 @@ int fab_fc_target_mode(FILE *out, int wait_ms)
 		fprintf(out, "fc-target-mode: no ports listed\n");
 		return 0;
 	}
-	/* qla2xxx loaded, every port named, every listed port there */
-	for (;;) {
-		for (i = 0, found = 0; i < n; i++)
-			found += !fab_fc_host(wwn[i], host, sizeof(host));
-		if ((found == n && qla_settled()) || now_ms() >= end)
+	for (left = n;; ) {
+		if (!fab_qla_param("qlini_mode", mode, sizeof(mode))) {
+			if (strcmp(mode, "dual")) {
+				fprintf(out, "fc-target-mode: qla2xxx runs with qlini_mode=%s: a port's own mode needs dual (fc-prepare --apply writes it; the initrd must have it)\n",
+					mode);
+				return 1;
+			}
+			last = last || now_ms() >= end;
+			settled = last || qla_settled();
+			for (i = 0; i < n && settled; i++) {
+				if (done[i] || fab_fc_host(wwn[i], host, sizeof(host)))
+					continue;
+				done[i] = 1;
+				left--;
+				if (set_disabled(out, wwn[i], host, wait_ms))
+					ret = 1;
+			}
+		} else if (now_ms() >= end) {
+			fprintf(out, "fc-target-mode: qla2xxx is not loaded after %d s\n",
+				wait_ms / 1000);
+			return 1;
+		}
+		if (!left || last)
 			break;
 		hook("wait");
 		usleep(100000);
 	}
-	if (fab_qla_param("qlini_mode", mode, sizeof(mode))) {
-		fprintf(out, "fc-target-mode: qla2xxx is not loaded after %d s\n",
-			wait_ms / 1000);
-		return 1;
-	}
-	if (strcmp(mode, "dual")) {
-		fprintf(out, "fc-target-mode: qla2xxx runs with qlini_mode=%s: a port's own mode needs dual (fc-prepare --apply writes it; the initrd must have it)\n",
-			mode);
-		return 1;
-	}
 	for (i = 0; i < n; i++) {
-		if (fab_fc_host(wwn[i], host, sizeof(host))) {
-			fprintf(out, "fc-target-mode: %s: no FC host has this port name after %d s\n",
-				wwn[i], wait_ms / 1000);
-			ret = 1;
+		if (done[i])
 			continue;
-		}
-		if (set_disabled(out, wwn[i], host, wait_ms))
-			ret = 1;
+		fprintf(out, "fc-target-mode: %s: no FC host has this port name after %d s\n",
+			wwn[i], wait_ms / 1000);
+		ret = 1;
 	}
 	return ret;
 }

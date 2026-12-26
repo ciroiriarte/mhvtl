@@ -200,11 +200,14 @@ Make the \fBqla2xxx\fR ports of \fI/etc/mhvtl/fc-target-ports\fR
 targets; \fBmhvtl-fc-target-mode.service\fR runs it once per boot,
 before \fBmhvtl-fabrics.service\fR. Only \fBfc-prepare \-\-apply\fR
 writes that file, so a port changes role only through it, never through
-\fBfabrics.conf\fR(5) or \fBapply\fR. It waits, up to \fB\-w\fR seconds
-(default 60), until \fBqla2xxx\fR is loaded, every \fBqla2xxx\fR
-fc_host has a non-zero \fBport_name\fR (the driver adds the SCSI host
-before it sets the name) and every listed WWPN has one. It needs the
-module in dual mode. For each listed port it reads
+\fBfabrics.conf\fR(5) or \fBapply\fR. It needs the module in dual
+mode. Once \fBqla2xxx\fR is loaded and every \fBqla2xxx\fR fc_host
+has a non-zero \fBport_name\fR (the driver adds the SCSI host before
+it sets the name), it handles each listed port it finds right away and
+waits, up to \fB\-w\fR seconds (default 60), only for the ones still
+missing (\fBmhvtl-fabrics.service\fR, ordered after it, still waits
+for that); at the end of the wait it handles the ports found even if a
+host still has no name. For each listed port it reads
 \fI/sys/class/scsi_host/host\fIN\fI/qlini_mode\fR: already
 \fBdisabled\fR is left alone; otherwise it writes \fBdisabled\fR and
 reads it back. The write resets the port's adapter only when the host's
