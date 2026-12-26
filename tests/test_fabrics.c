@@ -5658,7 +5658,8 @@ void test_prep_apply_tool_holds_lock(void)
 void test_prep_apply_metadata(void)
 {
 	const char	*ctx = "system_u:object_r:etc_t:s0";
-	char		 p[1024], got[256], *out;
+	const struct timespec old[2] = { { 1700000000, 0 }, { 1600000000, 0 } };
+	char		 p[1024], q[1024], got[256], *out;
 	struct stat	 st;
 	ssize_t		 k;
 	int		 sel;
@@ -5666,6 +5667,9 @@ void test_prep_apply_metadata(void)
 	apply_fixture(OS_DEBIAN);
 	snprintf(p, sizeof(p), "%s/" MODULES, root);
 	TEST_ASSERT(chmod(p, 02640) == 0);
+	TEST_ASSERT(utimensat(AT_FDCWD, p, old, 0) == 0);
+	snprintf(q, sizeof(q), "%s/" INITRD, root);
+	TEST_ASSERT(utimensat(AT_FDCWD, q, old, 0) == 0);
 	sel = !lsetxattr(p, "security.selinux", ctx, strlen(ctx) + 1, 0);
 	if (!sel)
 		TEST_MSG("no security.selinux here (%s): context not checked",
@@ -5679,17 +5683,25 @@ void test_prep_apply_metadata(void)
 		k = lgetxattr(p, "security.selinux", got, sizeof(got));
 		TEST_CHECK(k > 0 && !strcmp(got, ctx));
 	}
+	/* The backups keep the times, so the printed cp -p undo restores them */
+	snprintf(q, sizeof(q), "%s/" MODULES ".mhvtl-bak.T1", root);
+	TEST_CHECK(stat(q, &st) == 0 && st.st_mtim.tv_sec == old[1].tv_sec &&
+		   (st.st_mode & 07777) == 02640);
+	snprintf(q, sizeof(q), "%s/" INITRD ".mhvtl-bak.T1", root);
+	TEST_CHECK(stat(q, &st) == 0 && st.st_mtim.tv_sec == old[1].tv_sec);
 	apply_teardown();
 
 	/* Restored by a rollback */
 	apply_fixture(OS_DEBIAN);
 	snprintf(p, sizeof(p), "%s/" MODULES, root);
 	TEST_ASSERT(chmod(p, 0640) == 0);
+	TEST_ASSERT(utimensat(AT_FDCWD, p, old, 0) == 0);
 	put_file("initrd.rc", "1\n");
 	TEST_CHECK(apply_run(&out) == 5);
 	free(out);
 	TEST_CHECK(untouched());
-	TEST_CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0640);
+	TEST_CHECK(stat(p, &st) == 0 && (st.st_mode & 07777) == 0640 &&
+		   st.st_mtim.tv_sec == old[1].tv_sec);
 	apply_teardown();
 }
 

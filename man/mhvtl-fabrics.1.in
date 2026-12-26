@@ -535,7 +535,9 @@ written yet.
 .TP
 .B backed-up
 each existing file and the initrd copied to
-\fIpath\fB.mhvtl-bak.\fIid\fR, the drop-in directory made if
+\fIpath\fB.mhvtl-bak.\fIid\fR with its mode, owner, context and
+times (so the printed \fBcp \-p\fR undo, and a rollback, restore the
+modification time too), the drop-in directory made if
 recorded, and the new files written beside their
 targets as \fIpath\fB.mhvtl-new.\fIid\fR with the original's mode,
 owner and context, all \fBfsync\fR(2)ed. Neither suffix matches the

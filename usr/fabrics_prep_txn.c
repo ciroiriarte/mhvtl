@@ -324,16 +324,20 @@ static int get_meta(const char *path, struct txn_file *f)
 /*
  * Write data to a new file dst (real path; excl: it must not exist), with
  * meta (or mode only), fsync it, then its directory. src instead of data:
- * a copy of that file. On failure dst is removed. fail: the fail_at test
- * hook that fails the write.
+ * a copy of that file, with its access and modification times, so a
+ * backup restored by cp -p, or by a rollback, has the original's. On
+ * failure dst is removed. fail: the fail_at test hook that fails the
+ * write.
  */
 static int put_sync(const char *dst, const char *data, size_t len,
 		    const char *src, const struct txn_file *meta,
 		    unsigned mode, int excl, const char *fail)
 {
-	char	 chunk[65536];
-	ssize_t	 k;
-	int	 in = -1, out, e = 0;
+	char		 chunk[65536];
+	struct stat	 st;
+	struct timespec	 times[2];
+	ssize_t		 k;
+	int		 in = -1, out, e = 0;
 
 	if (src && (in = open(src, O_RDONLY | O_CLOEXEC)) < 0)
 		return -1;
@@ -355,6 +359,14 @@ static int put_sync(const char *dst, const char *data, size_t len,
 		e = errno;
 	if (!e && (meta ? set_meta(out, meta) : fchmod(out, mode)))
 		e = errno;
+	if (!e && src && fstat(in, &st))
+		e = errno;
+	if (!e && src) {
+		times[0] = st.st_atim;
+		times[1] = st.st_mtim;
+		if (futimens(out, times))
+			e = errno;
+	}
 	if (!e && fsync(out))
 		e = errno;
 	if (close(out) && !e)
@@ -1320,7 +1332,7 @@ static int txn_run(FILE *out, struct txn *t, const struct prep_plan *pl,
 			goto discard;
 		snprintf(hook, sizeof(hook), "backup:%d", k + 1);
 		if (stat(p, &st) ||
-		    put_sync(q, NULL, 0, p, i < t->n ? NULL : &t->im,
+		    put_sync(q, NULL, 0, p, i < t->n ? &t->f[i] : &t->im,
 			     st.st_mode & 07777, 1, hook)) {
 			prep_set_err(errbuf, errlen, "cannot back up %s to %s: %s", p,
 				q, strerror(errno));
