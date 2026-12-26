@@ -759,14 +759,20 @@ static int acked(const struct prep_plan *pl, const char *wwn)
  * The port, what is in use behind it, and a note when that is unknown.
  * changes: the plan changes the port's role, so --apply refuses when
  * something is in use behind it, when discovery is incomplete, and when
- * its use is unknown and --ack-dedicated doesn't name it.
+ * its use is unknown and --ack-dedicated doesn't name it. target: the
+ * port is a target now. A target port has no remote ports and often no
+ * link, so whether its use is known says nothing: no note. A target
+ * port that changes is a qla2xxx one going from module-wide disabled to
+ * dual mode: an initiator at each boot until mhvtl-fabrics enables its
+ * target, so it logs in to what it sees on the fabric; --apply asks for
+ * --ack-dedicated once, as for a port that becomes a target.
  */
 static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *pp,
-		       const char *state, int changes)
+		       const char *state, int changes, int target)
 {
 	struct uses	*u = calloc(1, sizeof(*u));
 	char		 why[256];
-	int		 i, unknown;
+	int		 i, unknown = 0;
 
 	fprintf(out, "  %s %s %s %s %s: %s\n", pp->wwn, pp->host, pp->pci,
 		pp->id, pp->driver, state);
@@ -777,9 +783,12 @@ static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *
 	use_port(u, pp);
 	for (i = 0; i < u->n; i++)
 		fprintf(out, "    in use: %s\n", u->line[i]);
-	unknown = port_unknown(pp, u, why, sizeof(why));
+	if (!target)
+		unknown = port_unknown(pp, u, why, sizeof(why));
 	if (unknown)
 		fprintf(out, "    note: %s: what sits behind it is unknown\n", why);
+	if (changes && target)
+		fprintf(out, "    note: with qla2xxx in dual mode it is an initiator at each boot until mhvtl-fabrics enables its target\n");
 	if (u->err[0]) {
 		refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 		       pp->wwn, u->err);
@@ -788,6 +797,12 @@ static void print_port(struct prep_plan *pl, FILE *out, const struct prep_port *
 
 		use_list(u, list, sizeof(list));
 		refuse(pl, "%s: in use behind %s: %s", pp->wwn, pp->host, list);
+	} else if (changes && target && !acked(pl, pp->wwn)) {
+		refuse(pl, "%s (%s, PCI %s) is a target now, and with qla2xxx in dual mode it is an initiator at each boot until mhvtl-fabrics enables its target; --ack-dedicated %s accepts that",
+		       pp->wwn, pp->host, pp->pci, pp->wwn);
+	} else if (changes && target && pl && pl->apply) {
+		fprintf(out, "    --ack-dedicated: %s (%s, PCI %s): an initiator at each boot until its target is enabled; accepted\n",
+			pp->wwn, pp->host, pp->pci);
 	} else if (changes && unknown < 0) {
 		refuse(pl, "%s: %s, so what uses it is unknown", pp->wwn, why);
 	} else if (changes && unknown && !acked(pl, pp->wwn)) {
@@ -1173,7 +1188,8 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 				 mode, ready[i] ? "ready" : "not a target");
 		if (!hmode[0] && !nohost[0])
 			snprintf(nohost, sizeof(nohost), "%s", pp[i].host);
-		print_port(pl, out, &pp[i], state, !ready[i]);
+		print_port(pl, out, &pp[i], state,
+			   !ready[i] || strcmp(mode, "dual") != 0, ready[i]);
 		need |= !ready[i];
 	}
 	if (qla_host_mode_cap(mode, nohost, release, reason, sizeof(reason)) <= 0) {
@@ -1341,9 +1357,9 @@ static void prepare_efct(struct prep_plan *pl, FILE *out, struct prep_port *pp, 
 	fprintf(out, "efct (experimental):\n");
 	for (i = 0; i < n; i++) {
 		if (!strcmp(pp[i].driver, "efct"))
-			print_port(pl, out, &pp[i], "ready", 0);
+			print_port(pl, out, &pp[i], "ready", 0, 1);
 		else if (is_mover(&pp[i]))
-			print_port(pl, out, &pp[i], "not a target, move it to efct", 1);
+			print_port(pl, out, &pp[i], "not a target, move it to efct", 1, 0);
 	}
 	rc = module_path(release, "efct", path, sizeof(path));
 	if (rc > 0)
@@ -1553,7 +1569,7 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 				continue;
 			print_port(pl, buf, &pp[i], !strcmp(pp[i].driver, "lpfc") ?
 				   "efct takes only LPe31000/LPe32000 (" EFCT_OVERRIDE_ID ") functions" :
-				   "not a driver mhvtl-fabrics exports", 0);
+				   "not a driver mhvtl-fabrics exports", 0, 0);
 			refuse(pl, "%s: no FC target driver takes it (driver %s, PCI ID %s)",
 			       pp[i].wwn, pp[i].driver, pp[i].id);
 		}

@@ -98,7 +98,11 @@ LVM volumes and mounts on them, and the FC-NVMe controllers whose
 \fBport_state\fR is not \fBOnline\fR, or that has no remote port, gets
 a note that what sits behind it is unknown: the FC transport removes a
 remote port and its devices from sysfs once \fBdev_loss_tmo\fR expires,
-and they come back with the link. Then the commands:
+and they come back with the link. A port that is a target now gets no
+such note: it has no remote ports, and often no link. A \fBqla2xxx\fR
+port that is a target under module-wide \fBdisabled\fR gets a note
+that in dual mode it is an initiator at each boot until
+\fBmhvtl-fabrics\fR enables its target. Then the commands:
 .RS
 .IP \(bu 2
 \fBqla2xxx\fR: always \fBqlini_mode=dual\fR in
@@ -165,7 +169,10 @@ port not named that goes to dual mode with the module (unless
 \fB\-\-port\fR left out counts as not named), or an \fBlpfc\fR
 function the udev rule moves to \fBefct\fR; when what sits behind such
 a port is unknown (see above), unless \fB\-\-ack\-dedicated\fR names it
-(\fB\-\-ack\-in\-use\-dual\fR for a port going to dual mode); when a
+(\fB\-\-ack\-in\-use\-dual\fR for a port going to dual mode);
+for a named \fBqla2xxx\fR port that is a target under module-wide
+\fBdisabled\fR, since dual mode makes it an initiator at each boot until
+its target is enabled, unless \fB\-\-ack\-dedicated\fR names it; when a
 directory of that chain, its \fBport_state\fR, or \fI/sys/class/nvme\fR
 can't be read, which no acknowledgement covers; when a \fBqla2xxx\fR
 port not named is a target now (module-wide \fBdisabled\fR, its own
@@ -312,7 +319,10 @@ For \fBfc-prepare\fR: write the files and rebuild the initrd.
 .BI \-\-ack\-dedicated " wwpn"
 For \fBfc-prepare \-\-apply\fR: the port \fIwwpn\fR, which the plan
 makes a target, is dedicated to it although what sits behind it can't
-be seen (link not \fBOnline\fR, no remote port). Repeatable. The output
+be seen (link not \fBOnline\fR, no remote port), or, for a \fBqla2xxx\fR
+port that is a target under module-wide \fBdisabled\fR, is dedicated
+to it although dual mode makes it an initiator at each boot until its
+target is enabled. Repeatable. The output
 names it with its SCSI host and PCI function. It never accepts what is
 seen in use, a port whose state can't be read, conflicting options or
 an unknown per-host \fBqlini_mode\fR.

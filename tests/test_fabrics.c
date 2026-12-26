@@ -4500,7 +4500,10 @@ void test_prep_qla_dual(void)
 
 /*
  * A port in target mode the old way (module-wide disabled): ready, but the
- * module moves to dual mode; set up as fc-prepare does: nothing to do
+ * module moves to dual mode, so it is an initiator at each boot until its
+ * target is enabled: said (VM 159, 2026-12-26: 61 s of PRLI attempts
+ * against the peer); set up as fc-prepare does: nothing to do. A target
+ * port has no remote ports and maybe no link: no "unknown" note.
  */
 void test_prep_qla_ready(void)
 {
@@ -4512,6 +4515,7 @@ void test_prep_qla_ready(void)
 		"kernel " REL ", Debian GNU/Linux 13 (trixie): initrd by update-initramfs\n"
 		"qla2xxx (tcm_qla2xxx):\n"
 		"  " FC_B " host7 0000:07:00.0 1077:2031 qla2xxx: qlini_mode=disabled, ready\n"
+		"    note: with qla2xxx in dual mode it is an initiator at each boot until mhvtl-fabrics enables its target\n"
 		QLA_CONF_E(QLA_TAPE_E)
 		QLA_PORTS_E(FC_B)
 		"  qla2xxx loads from the initrd: rebuild it:\n"
@@ -4527,7 +4531,18 @@ void test_prep_qla_ready(void)
 	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
 	TEST_CHECK_(strstr(out, "qlini_mode=dual, host7 qlini_mode=disabled, ready\n") &&
 		    !strstr(out, "echo") && !strstr(out, "reboot") &&
-		    !strstr(out, "    update-initramfs"), "%s", out);
+		    !strstr(out, "    update-initramfs") &&
+		    !strstr(out, "note:"), "%s", out);
+	free(out);
+	prep_teardown();
+
+	prep_qla("dual\n", "disabled", OS_DEBIAN);
+	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
+	put_file("sys/class/fc_host/host7/port_state", "Linkdown\n");
+	raw_hosts = 1;
+	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "host7 qlini_mode=disabled, ready\n") &&
+		    !strstr(out, "what sits behind it is unknown"), "%s", out);
 	free(out);
 	prep_teardown();
 }
@@ -6130,12 +6145,24 @@ void test_prep_apply_dropin_dir(void)
 	free(out);
 	apply_teardown();
 
-	/* An earlier fc-prepare's qlini_mode=disabled: replaced by dual */
+	/*
+	 * An earlier fc-prepare's qlini_mode=disabled: replaced by dual. The
+	 * target port then is an initiator at each boot until its target is
+	 * enabled: --ack-dedicated once
+	 */
 	apply_fixture(OS_DEBIAN);
 	put_file("sys/module/qla2xxx/parameters/qlini_mode", "disabled\n");
 	put_file(QLA_CONF, "options qla2xxx qlini_mode=disabled\noptions qla2xxx ql2xtgt_tape_enable=1\n");
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, FC_B " (host7, PCI 0000:07:00.0) is a target now, and with qla2xxx in dual mode it is an initiator at each boot until mhvtl-fabrics enables its target; --ack-dedicated " FC_B " accepts that") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(holds(MANIFEST, NULL) && count_named(".mhvtl-bak.") == 0);
+	strcpy(apply_ack[0], FC_B);
+	n_apply_ack = 1;
 	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
-	TEST_CHECK_(strstr(out, "  changed ") && strstr(out, "/etc/modprobe.d/qla2xxx-target.conf\n"),
+	TEST_CHECK_(strstr(out, "    --ack-dedicated: " FC_B " (host7, PCI 0000:07:00.0): an initiator at each boot until its target is enabled; accepted\n") &&
+		    strstr(out, "  changed ") && strstr(out, "/etc/modprobe.d/qla2xxx-target.conf\n"),
 		    "%s", out);
 	free(out);
 	TEST_CHECK(installed());
