@@ -936,6 +936,41 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
 }
 
 /*
+ * A WWPN of fc-target-ports (cur_ports) that is not in pp and that no
+ * fc_host has now: an HBA whose probe failed, a dead PCI function, or
+ * one taken out for a while. check_siblings() never sees it, and the
+ * new file would leave it out, so it would come back an initiator.
+ * Whether it is still meant to be a target is unknown: print mode warns,
+ * --apply refuses, as for a target port that is present but not named.
+ * Bringing it back and naming it, or deleting its line, settles it.
+ */
+static void check_absent_listed(struct prep_plan *pl, FILE *out,
+				const struct prep_port *pp, int n,
+				const char *cur_ports)
+{
+	char		 w[FAB_WWN_MAX], line[128], host[64];
+	const char	*l, *nl;
+	size_t		 k;
+	int		 i;
+
+	for (l = cur_ports; l && *l; l = nl ? nl + 1 : NULL) {
+		nl = strchr(l, '\n');
+		k = nl ? (size_t)(nl - l) : strlen(l);
+		snprintf(line, sizeof(line), "%.*s", (int)(k < 127 ? k : 127), l);
+		if (line[0] == '#' || fab_fc_wwn(line, w))
+			continue;
+		for (i = 0; i < n && strcmp(pp[i].wwn, w); i++)
+			;
+		if (i < n || !fab_fc_host(w, host, sizeof(host)))
+			continue;
+		fprintf(out, "  warning: %s is in " FAB_FC_TARGET_PORTS ", but no FC host has it now; the file below leaves it out, so it would be an initiator when it is back\n",
+			w);
+		refuse(pl, "%s is in " FAB_FC_TARGET_PORTS ", but no FC host has it now, so whether it is still a target port is unknown: bring it back and name it with --port too, or delete its line to let it be an initiator",
+		       w);
+	}
+}
+
+/*
  * Whether the value of qla2xxx option key in the words of a modprobe.d
  * "options qla2xxx ..." line or the kernel command line (prefix
  * "qla2xxx.") differs from want: the conflicting word in bad
@@ -1150,6 +1185,8 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 		cur_ports = read_all(p);
 	rc = check_siblings(pl, out, pp, n, strcmp(mode, "dual") != 0, cur_ports,
 			    errbuf, errlen);
+	if (!rc)
+		check_absent_listed(pl, out, pp, n, cur_ports);
 	free(cur_ports);
 	if (rc)
 		return -1;

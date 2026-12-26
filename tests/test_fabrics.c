@@ -5114,6 +5114,41 @@ static void expect_refused(const char *why)
 
 #define LUN7	"sys/devices/pci0000:00/0000:07:00.0/host7/rport-7:0-0/target7:0:0/7:0:0:0"
 
+/*
+ * A port an earlier fc-prepare listed that no fc_host has now (VM 159,
+ * 2026-12-26: a dead PCI function): print mode warns that the new file
+ * leaves it out, --apply refuses with nothing written; deleting its line
+ * settles it
+ */
+void test_prep_absent_listed(void)
+{
+	char *out;
+
+	prep_qla("dual\n", "enabled", OS_DEBIAN);
+	put_file(PORTS_FILE, PORTS_HDR FC_I1 "\n" FC_B "\n");
+	TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  warning: " FC_I1 " is in /etc/mhvtl/fc-target-ports, but no FC host has it now; the file below leaves it out, so it would be an initiator when it is back\n") != NULL,
+		    "%s", out);
+	free(out);
+	prep_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	put_file(PORTS_FILE, PORTS_HDR FC_I1 "\n" FC_B "\n");
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, FC_I1 " is in /etc/mhvtl/fc-target-ports, but no FC host has it now, so whether it is still a target port is unknown: bring it back and name it with --port too, or delete its line to let it be an initiator") != NULL,
+		    "%s", err);
+	TEST_CHECK_(!*out, "%s", out);
+	free(out);
+	TEST_CHECK(holds(PORTS_FILE, PORTS_HDR FC_I1 "\n" FC_B "\n") &&
+		   holds(QLA_CONF, NULL) && holds(MANIFEST, NULL) &&
+		   count_named(".mhvtl-bak.") == 0);
+	put_file(PORTS_FILE, PORTS_HDR FC_B "\n");
+	TEST_CHECK_(apply_run(&out) == 0, "%s", err);
+	free(out);
+	TEST_CHECK(holds(PORTS_FILE, NEW_PORTS));
+	apply_teardown();
+}
+
 /* What sits behind the HBA, or can't be read: refused */
 void test_prep_apply_refused_in_use(void)
 {
@@ -6805,6 +6840,7 @@ TEST_LIST = {
 	{ "prep_holders", test_prep_holders },
 	{ "prep_apply", test_prep_apply },
 	{ "prep_apply_golden", test_prep_apply_golden },
+	{ "prep_absent_listed", test_prep_absent_listed },
 	{ "prep_apply_refused_in_use", test_prep_apply_refused_in_use },
 	{ "prep_apply_refused", test_prep_apply_refused },
 	{ "prep_apply_refused_nvme", test_prep_apply_refused_nvme },

@@ -171,6 +171,10 @@ can't be read, which no acknowledgement covers; when a \fBqla2xxx\fR
 port not named is a target now (module-wide \fBdisabled\fR, its own
 \fBqlini_mode\fR \fBdisabled\fR, or in \fI/etc/mhvtl/fc-target-ports\fR)
 and would become an initiator: name it with \fB\-\-port\fR too; when
+a WWPN of \fI/etc/mhvtl/fc-target-ports\fR is not named and no fc_host
+has it now (a failed probe, an HBA taken out), since the new file would
+leave it out and it would come back an initiator: bring it back and
+name it, or delete its line (print mode warns); when
 the kernel can't be shown to have a per-host \fBqlini_mode\fR (see
 above); when \fBmhvtl-fc-target-mode.service\fR is not installed in
 \fI/usr/lib/systemd/system\fR or \fI/lib/systemd/system\fR; when a
