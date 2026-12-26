@@ -202,10 +202,18 @@ fc_host has a non-zero \fBport_name\fR (the driver adds the SCSI host
 before it sets the name) and every listed WWPN has one. It needs the
 module in dual mode. For each listed port it reads
 \fI/sys/class/scsi_host/host\fIN\fI/qlini_mode\fR: already
-\fBdisabled\fR is left alone; otherwise it writes \fBdisabled\fR,
-reads it back, and waits as long for \fBport_state\fR \fBOnline\fR,
-logging the result: the write resets the port's adapter. Hosts not
-listed are never touched. A listed port not found, a missing,
+\fBdisabled\fR is left alone; otherwise it writes \fBdisabled\fR and
+reads it back. The write resets the port's adapter only when the host's
+\fBactive_mode\fR already has \fBTarget\fR (it then reads
+\fBTarget\fR): it waits up to \fB\-w\fR seconds until
+\fBtotal_isp_aborts\fR has gone up and the reset is over (the count
+unchanged and \fBport_state\fR no longer \fBOffline\fR), and logs how
+long it took; a reset that doesn't start or finish is an error. Not for
+\fBOnline\fR: the port has no link until \fBapply\fR enables its
+target. With \fBactive_mode\fR \fBInitiator\fR, as at boot,
+\fBqla2xxx\fR only records the mode, and the port stays an initiator
+until \fBapply\fR enables its target, which resets the adapter. Hosts
+not listed are never touched. A listed port not found, a missing,
 unreadable or unwritable attribute, or a read-back mismatch is logged
 and the exit status is 1, after the other ports were handled; running it
 again is harmless.
@@ -271,7 +279,7 @@ Device configuration, default \fI@CONFIG_PATH@/device.conf\fR.
 .BI \-w " seconds"
 How long \fBapply\fR waits for the backstores, 0 to 3600. The default is
 3 seconds per LUN, at least 60. For \fBfc-target-mode\fR: how long it
-waits for the ports, and then for each changed port's link, default 60.
+waits for the ports, and then for each adapter reset, default 60.
 .TP
 .B \-f
 Let \fBapply\fR remove or move LUNs even when that drops persistent
@@ -408,8 +416,9 @@ can take the initiator role, and a role change resets the adapter.
 example. \fBqla2xxx\fR is in the initrd, so rebuild it after the change
 (\fBupdate-initramfs \-u\fR, \fBdracut \-f\fR) and reboot;
 \fBfc-prepare\fR prints the lines for the listed ports. In dual mode
-the ports are initiators from the module load until
-\fBmhvtl-fc-target-mode.service\fR has run.
+the ports are initiators from the module load until \fBapply\fR
+enables their targets (\fBmhvtl-fc-target-mode.service\fR runs
+before it and sets their own mode).
 A port has no link in this mode until its target is enabled; once it is,
 a link that isn't \fBOnline\fR degrades the port, also right after
 \fBapply\fR enabled it (after waiting up to 10 seconds for the link).

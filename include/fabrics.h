@@ -421,8 +421,9 @@ int fab_qla_host_mode(const char *path, char *mode, size_t len);
 /*
  * fc-target-mode (usr/fabrics_tmode.c): wait up to wait_ms for qla2xxx
  * and the ports of FAB_FC_TARGET_PORTS, then set each one's own
- * qlini_mode to disabled unless it is already, read it back and wait as
- * long for its link. Logs to out. 0 every port is a target; 1 not.
+ * qlini_mode to disabled unless it is already, read it back and, when
+ * the write resets the ISP, wait as long for the reset to end. Logs to
+ * out. 0 every port is a target; 1 not.
  * fab_tmode_hook (tests) sees "wait", "written:<host>", "settle:<host>".
  */
 int fab_fc_target_mode(FILE *out, int wait_ms);

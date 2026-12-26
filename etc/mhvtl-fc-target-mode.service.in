@@ -4,8 +4,9 @@ Documentation=man:mhvtl-fabrics(1)
 # Pulled in at boot by /etc/systemd/system/sysinit.target.d/mhvtl-fc-target-mode.conf,
 # which mhvtl-fabrics fc-prepare --apply writes; never enabled itself.
 # qla2xxx runs in dual mode, so the listed ports are initiators too until
-# this has run: it starts as soon as /etc is mounted and modules-load.d
-# has run, and before mhvtl-fabrics.service, which exports the ports.
+# their targets are enabled: this sets their own mode as soon as /etc is
+# mounted and modules-load.d has run, and before mhvtl-fabrics.service,
+# which enables the targets.
 # sysinit.target doesn't wait for it (Wants= without Before=), so a slow
 # port doesn't hold up the boot.
 DefaultDependencies=no
@@ -18,8 +19,8 @@ ConditionPathExists=/etc/mhvtl/fc-target-ports
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Waits up to 60 s for the ports, then up to 60 s for each link it reset;
-# exits 1 (failed unit) when a listed port is missing or won't change.
-# No ExecReload: each change of a port's mode resets its ISP.
+# Waits up to 60 s for the ports, then up to 60 s for each ISP reset its
+# write causes; exits 1 (failed unit) when a listed port is missing or
+# won't change. No ExecReload: a change of a port's mode can reset its ISP.
 ExecStart=@BIN_PATH@/mhvtl-fabrics -w 60 fc-target-mode
 TimeoutStartSec=infinity
