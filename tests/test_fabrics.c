@@ -5308,7 +5308,7 @@ static int apply_acked(unsigned int flags, char **text)
 /* Ports a change would reach beyond the listed ones, other refusals */
 void test_prep_apply_refused(void)
 {
-	int	 loaded;
+	int	 loaded, i;
 	char	 dir[600];
 	static const char listed[][FAB_WWN_MAX] = { FC_B, FC_C };
 	char *out;
@@ -5510,6 +5510,54 @@ void test_prep_apply_refused(void)
 		    "%s", err);
 	free(out);
 	TEST_CHECK(untouched());
+	apply_teardown();
+
+	/*
+	 * exclusive: enabling its target makes a port a target, so one in the
+	 * FC record or with a target in configfs would stop being one
+	 */
+	for (i = 0; i < 3; i++) {
+		apply_fixture(OS_DEBIAN);
+		put_file("sys/module/qla2xxx/parameters/qlini_mode", "exclusive\n");
+		if (i < 2) {
+			fake_fc_host("host8", FC_C, "qla2xxx");
+			prep_pci_id("host8", "0x1077\n", "0x2031\n");
+		}
+		if (i == 1) {
+			put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
+			put_file("target/qla2xxx/" FC_C "/tpgt_1/enable", "1\n");
+		}
+		apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
+		n_apply_ack = 1;
+		snprintf(apply_ack[0], FAB_WWN_MAX, "%s", FC_B);
+		TEST_CHECK(apply_ports(PORTS_B, 1, PORTS_BC, i == 1 ? 1 : 2,
+				       &out) == 2);
+		TEST_CHECK_(strstr(err, i < 2 ?
+				   FC_C " (host8, PCI 0000:08:00.0) is a target now" :
+				   FC_C " is in the FC record of fabrics.conf, but no FC host has it now") != NULL,
+			    "%d: %s", i, err);
+		free(out);
+		TEST_CHECK(untouched());
+		apply_teardown();
+	}
+
+	/* A modprobe.d directory that can't be listed */
+	apply_fixture(OS_DEBIAN);
+	put_file("run/modprobe.d", "");
+	expect_refused("run/modprobe.d");
+	apply_teardown();
+
+	/* The installed kernels: a newer one may be among them */
+	apply_fixture(OS_DEBIAN);
+	put_file("usr/lib/modules", "");
+	expect_refused("usr/lib/modules");
+	apply_teardown();
+
+	/* The mount table */
+	apply_fixture(OS_DEBIAN);
+	del_file("proc/self/mounts");
+	put_file("proc/self/mounts/x", "");
+	expect_refused("proc/self/mounts");
 	apply_teardown();
 
 	/* A modprobe.d file that can't be read may set qlini_mode too */
@@ -7001,6 +7049,13 @@ void test_tmode_errors(void)
 	TEST_CHECK(tmode_run(300, &out) == 1);
 	TEST_CHECK_(strstr(out, "fc-target-mode: cannot read ") != NULL, "%s", out);
 	free(out);
+	put_file(PORTS_FILE "/x", "");
+	TEST_CHECK(tmode_run(300, &out) == 1);
+	TEST_CHECK_(strstr(out, "fc-target-ports to its end: ") != NULL, "%s", out);
+	free(out);
+	del_file(PORTS_FILE "/x");
+	snprintf(p, sizeof(p), "%s/" PORTS_FILE, root);
+	TEST_ASSERT(rmdir(p) == 0);
 	put_file(PORTS_FILE, PORTS_HDR "  # comment\n\nnot-a-wwpn\n");
 	TEST_CHECK(tmode_run(300, &out) == 1);
 	TEST_CHECK_(strstr(out, "fc-target-ports line 4: not a WWPN\n") != NULL, "%s", out);

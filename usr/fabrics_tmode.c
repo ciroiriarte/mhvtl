@@ -79,6 +79,11 @@ static int read_ports(FILE *out, char (*wwn)[FAB_WWN_MAX], int max)
 		}
 		n++;
 	}
+	if (!bad && !feof(fp)) {
+		fprintf(out, "fc-target-mode: cannot read %s to its end: %s\n",
+			p, strerror(errno));
+		bad = 1;
+	}
 	free(line);
 	fclose(fp);
 	return bad ? -1 : n;

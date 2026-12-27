@@ -537,6 +537,27 @@ static char *read_all(const char *path)
 	return buf;
 }
 
+/* opendir() and readdir() with the same rule: missing is fine */
+static DIR *open_dir(const char *path)
+{
+	DIR *d = opendir(path);
+
+	if (!d && errno != ENOENT)
+		read_error(path);
+	return d;
+}
+
+static struct dirent *next_entry(DIR *d, const char *path)
+{
+	struct dirent *e;
+
+	errno = 0;
+	e = readdir(d);
+	if (!e && errno)
+		read_error(path);
+	return e;
+}
+
 /* ---- host facts ---- */
 
 static void kernel_release(char *release, size_t len)
@@ -937,6 +958,8 @@ static int qla_has_target(const char *wwn)
  * not in the FC record of fabrics.conf there is nothing to stop using, so
  * it counts as a port whose use is unknown. The FC record matters when
  * mhvtl-fabrics or tcm_qla2xxx isn't up: configfs has no target then.
+ * In exclusive mode a port with a target in configfs or in the FC record
+ * is one too: enabling its target switches the port, which dual doesn't.
  * When the module changes to dual (dual_change), what is behind them, or
  * that it is unknown, refuses too, unless --ack-in-use-dual accepts it;
  * that never covers incomplete discovery. An fc_host whose port name or
@@ -956,6 +979,7 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
 	int		 i, idle, target, unknown, ret = 0;
 	int		 dual_change = strcmp(mode, "dual") != 0;
 	int		 all_target = !strcmp(mode, "disabled");
+	int		 exclusive = !strcmp(mode, "exclusive");
 
 	if (prep_mkpath(p, "%s/class/fc_host", sysfs_root) || !(d = opendir(p))) {
 		prep_set_err(errbuf, errlen, "cannot list %s/class/fc_host", sysfs_root);
@@ -993,7 +1017,9 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
 		if (discover(&q, pl->refuse, sizeof(pl->refuse)))
 			break;
 		target = in_ports_file(cur_ports, q.wwn) ||
-			 (all_target && is_listed(q.wwn, pl->listed, pl->n_listed));
+			 ((all_target || exclusive) &&
+			  is_listed(q.wwn, pl->listed, pl->n_listed)) ||
+			 (exclusive && qla_has_target(q.wwn));
 		idle = 0;
 		if (!target &&
 		    fabric_qla2xxx.check_port(q.wwn, reason, sizeof(reason)) >= 0) {
@@ -1050,12 +1076,12 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
  * Whether it is still meant to be a target is unknown: print mode warns,
  * --apply refuses, as for a target port that is present but not named.
  * Bringing it back and naming it, or deleting its line, settles it.
- * Likewise a port of the FC record under module-wide disabled (all_target):
- * it was a target while it was there.
+ * Likewise a port of the FC record under module-wide disabled or exclusive
+ * (target_mode): it was a target while it was there.
  */
 static void check_absent_listed(struct prep_plan *pl, FILE *out,
 				const struct prep_port *pp, int n,
-				const char *cur_ports, int all_target)
+				const char *cur_ports, int target_mode)
 {
 	char		 w[FAB_WWN_MAX], host[64];
 	const char	*l, *nl;
@@ -1074,7 +1100,7 @@ static void check_absent_listed(struct prep_plan *pl, FILE *out,
 		refuse(pl, "%s is in " FAB_FC_TARGET_PORTS ", but no FC host has it now, so whether it is still a target port is unknown: bring it back and name it with --port too, or delete its line to let it be an initiator",
 		       w);
 	}
-	for (i = 0; all_target && i < pl->n_listed; i++) {
+	for (i = 0; target_mode && i < pl->n_listed; i++) {
 		int k;
 
 		for (k = 0; k < n && strcmp(pp[k].wwn, pl->listed[i]); k++)
@@ -1133,9 +1159,9 @@ static void check_qla_options(struct prep_plan *pl, FILE *out,
 
 	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
 		if (prep_mkpath(p, "%s%s", fab_prep_root, dirs[i]) ||
-		    !(d = opendir(p)))
+		    !(d = open_dir(p)))
 			continue;
-		while ((e = readdir(d))) {
+		while ((e = next_entry(d, dirs[i]))) {
 			k = strlen(e->d_name);
 			if (k < 5 || strcmp(e->d_name + k - 5, ".conf") ||
 			    prep_mkpath(p, "%s/%s", dirs[i], e->d_name) ||
@@ -1310,7 +1336,8 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 			    errbuf, errlen);
 	if (!rc)
 		check_absent_listed(pl, out, pp, n, cur_ports,
-				    !strcmp(mode, "disabled"));
+				    !strcmp(mode, "disabled") ||
+				    !strcmp(mode, "exclusive"));
 	free(cur_ports);
 	if (rc)
 		return -1;
@@ -1400,9 +1427,9 @@ static int dracut_has_efct(void)
 	int		 found = 0;
 	size_t		 k;
 
-	if (prep_mkpath(p, "%s" DRACUT_CONF_D, fab_prep_root) || !(d = opendir(p)))
+	if (prep_mkpath(p, "%s" DRACUT_CONF_D, fab_prep_root) || !(d = open_dir(p)))
 		return 0;
-	while (!found && (e = readdir(d))) {
+	while (!found && (e = next_entry(d, DRACUT_CONF_D))) {
 		k = strlen(e->d_name);
 		if (k < 5 || strcmp(e->d_name + k - 5, ".conf") ||
 		    prep_mkpath(p, "%s" DRACUT_CONF_D "/%s", fab_prep_root,
@@ -1585,9 +1612,9 @@ static void check_newer_kernel(struct prep_plan *pl)
 
 	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
 		if (prep_mkpath(p, "%s%s", fab_prep_root, dirs[i]) ||
-		    !(d = opendir(p)))
+		    !(d = open_dir(p)))
 			continue;
-		while ((e = readdir(d))) {
+		while ((e = next_entry(d, dirs[i]))) {
 			if (e->d_name[0] == '.' ||
 			    strverscmp(e->d_name, pl->release) <= 0 ||
 			    prep_mkpath(p, "%s%s/%s/modules.dep", fab_prep_root,
@@ -1649,6 +1676,7 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 		free(pp);
 		return -1;
 	}
+	read_failed[0] = '\0';
 	kernel_release(pl->release, sizeof(pl->release));
 	dist = pl->dist = get_distro(name, sizeof(name), &el9);
 	fprintf(buf, "kernel %s, %s: %s\n", pl->release, name,
@@ -1659,7 +1687,6 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 	if (!prep_mkpath(p, "%s/proc/self/mounts", fab_prep_root))
 		mounts = read_all(p);
 
-	read_failed[0] = '\0';
 	pl->listed = listed;
 	pl->n_listed = n_listed;
 	if (prepare_qla(pl, buf, pp, n, dist, pl->release, errbuf, errlen))
@@ -1692,10 +1719,10 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 				fprintf(buf, "note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
 		}
 	}
-	if (!ret && read_failed[0])
-		refuse(pl, "cannot read %s", read_failed);
 	if (!ret && pl->rebuild && pl->apply)
 		check_newer_kernel(pl);
+	if (!ret && read_failed[0])
+		refuse(pl, "cannot read %s", read_failed);
 	if (!ret && (pl->n || pl->rebuild) && dist == DISTRO_UNKNOWN)
 		refuse(pl, "%s: which initrd tool rebuilds the initrd is unknown",
 		       name);

@@ -176,18 +176,23 @@ its target is enabled, unless \fB\-\-ack\-dedicated\fR names it; when a
 directory of that chain, its \fBport_state\fR, or \fI/sys/class/nvme\fR
 can't be read, which no acknowledgement covers; when a \fBqla2xxx\fR
 port not named is a target now (module-wide \fBdisabled\fR, its own
-\fBqlini_mode\fR \fBdisabled\fR, or in \fI/etc/mhvtl/fc-target-ports\fR)
+\fBqlini_mode\fR \fBdisabled\fR, in \fI/etc/mhvtl/fc-target-ports\fR, or,
+under module-wide \fBexclusive\fR, with a target in configfs or in the
+\fBFC\fR record)
 and would become an initiator: name it with \fB\-\-port\fR too (a
 port that only module-wide \fBdisabled\fR put in target mode, with no
 target in configfs and not in the \fBFC\fR record, needs
 \fB\-\-ack\-in\-use\-dual\fR instead); when
-a file it needs, such as \fI/etc/mhvtl/fc-target-ports\fR or a
-\fI*.conf\fR of \fImodprobe.d\fR, is there but can't be read; when
+a file or directory it needs is there but can't be read, such as
+\fI/etc/mhvtl/fc-target-ports\fR, \fI/proc/self/mounts\fR, a
+\fImodprobe.d\fR directory or a \fI*.conf\fR in it,
+\fI/etc/dracut.conf.d\fR or \fI/lib/modules\fR; when
 a WWPN of \fI/etc/mhvtl/fc-target-ports\fR is not named and no fc_host
 has it now (a failed probe, an HBA taken out), since the new file would
 leave it out and it would come back an initiator: bring it back and
 name it, or delete its line (print mode warns); the same for one in
-the \fBFC\fR record under module-wide \fBdisabled\fR; when
+the \fBFC\fR record under module-wide \fBdisabled\fR or
+\fBexclusive\fR; when
 the kernel can't be shown to have a per-host \fBqlini_mode\fR (see
 above); when \fBmhvtl-fc-target-mode.service\fR is not installed in
 \fI/usr/lib/systemd/system\fR or \fI/lib/systemd/system\fR; when a
@@ -363,7 +368,8 @@ Failure. \fBapply\fR stops at the first error. \fBfc-prepare
 less room in \fI/boot\fR than 3 times the initrd, a failed backup or
 staged copy, which is then deleted). \fB\-\-recover\fR: a manifest it
 does not accept. \fBfc-target-mode\fR: a listed port it could not
-make a target.
+make a target, or \fI/etc/mhvtl/fc-target-ports\fR can't be read to its
+end or has a bad line, and then no port is switched.
 .TP
 .B 2
 \fBfc-prepare\fR refused: discovery of a port was incomplete. With
