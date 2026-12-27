@@ -229,7 +229,12 @@ its target. From \fBdual\fR with \fBactive_mode\fR \fBInitiator\fR,
 as at boot, or from \fBexclusive\fR, \fBqla2xxx\fR only records the
 mode, and the port stays an initiator until \fBapply\fR enables its
 target, which resets the adapter. Hosts
-not listed are never touched. A listed port not found, a missing,
+not listed are never touched. There is no way back at run time: writing
+\fBdual\fR to the \fBqlini_mode\fR of a port whose target was removed
+does not make it an initiator again (its \fBactive_mode\fR reads
+\fBunknown\fR); delete its line from
+\fI/etc/mhvtl/fc-target-ports\fR and reboot, or reload \fBqla2xxx\fR.
+A listed port not found, a missing,
 unreadable or unwritable attribute, or a read-back mismatch is logged
 and the exit status is 1, after the other ports were handled; running it
 again is harmless.

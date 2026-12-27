@@ -227,6 +227,7 @@ static int set_disabled(FILE *out, const char *wwn, const char *host,
 			wwn, host, mode, host);
 		return -1;
 	}
+	fflush(out);	/* the ports before this one, as in fab_fc_target_mode() */
 	t0 = now_ms();
 	end = t0 + settle_ms;
 	for (;;) {
@@ -306,6 +307,8 @@ int fab_fc_target_mode(FILE *out, int wait_ms)
 		}
 		if (!left || last)
 			break;
+		/* stdout is a pipe to the journal: log a switch when it happens */
+		fflush(out);
 		hook("wait");
 		usleep(100000);
 	}

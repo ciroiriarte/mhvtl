@@ -6498,9 +6498,13 @@ static int	 tmode_online_after;	/* reset over (Linkdown) after settles */
 static int	 tmode_written_at;	/* tmode_waits when host7 was written */
 static int	 tmode_late_after;	/* host9 (FC_I1) shows after waits */
 static int	 tmode_retry_after;	/* a failed abort retried after settles */
+static size_t	 tmode_len;	/* flushed output: a memstream sets it then */
+static size_t	 tmode_logged;	/* of that, at the first wait */
 
 static void tmode_hook(const char *at)
 {
+	if (!strcmp(at, "wait") && !tmode_waits)
+		tmode_logged = tmode_len;
 	if (!strcmp(at, "wait") && ++tmode_waits == tmode_name_after)
 		put_file(HOST7_NAME, "0x200134800d2051a9\n");
 	if (!strcmp(at, "wait") && tmode_waits == tmode_late_after) {
@@ -6566,11 +6570,11 @@ static void tmode_teardown(void)
 
 static int tmode_run(int wait_ms, char **out)
 {
-	size_t	 len;
-	FILE	*fp = open_memstream(out, &len);
+	FILE	*fp = open_memstream(out, &tmode_len);
 	int	 ret;
 
 	TEST_ASSERT(fp != NULL);
+	tmode_len = tmode_logged = 0;
 	ret = fab_fc_target_mode(fp, wait_ms);
 	fclose(fp);
 	return ret;
@@ -6761,6 +6765,8 @@ void test_tmode_wait_name(void)
 	free(out);
 	TEST_CHECK_(tmode_written_at == 0, "host7 written after %d waits",
 		    tmode_written_at);
+	/* and logged then, not at exit (VM 159: 60 s late in the journal) */
+	TEST_CHECK(tmode_logged > 0);
 	TEST_CHECK(tmode_waits == 5 && tmode_writes == 2 &&
 		   holds("sys/class/scsi_host/host9/qlini_mode", "disabled\n"));
 	tmode_teardown();
