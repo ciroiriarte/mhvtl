@@ -5498,6 +5498,34 @@ void test_prep_apply_refused(void)
 		apply_teardown();
 	}
 
+	/* In the FC record, not named, and gone for now: it was a target */
+	apply_fixture(OS_DEBIAN);
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "disabled\n");
+	TEST_CHECK(apply_ports(PORTS_B, 1, PORTS_BC, 2, &out) == 2);
+	free(out);
+	n_apply_ack = 1;
+	snprintf(apply_ack[0], FAB_WWN_MAX, "%s", FC_B);
+	TEST_CHECK(apply_ports(PORTS_B, 1, PORTS_BC, 2, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " is in the FC record of fabrics.conf, but no FC host has it now") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+
+	/* A modprobe.d file that can't be read may set qlini_mode too */
+	apply_fixture(OS_DEBIAN);
+	put_file("etc/modprobe.d/zz.conf/x", "");
+	expect_refused("etc/modprobe.d/zz.conf");
+	apply_teardown();
+
+	/* and the efct rules, which would be written twice */
+	apply_fixture(OS_DEBIAN);
+	put_file(RULES "/x", "");
+	TEST_CHECK(apply_run(&out) == 2);
+	TEST_CHECK_(strstr(err, "cannot read ") != NULL, "%s", err);
+	free(out);
+	apply_teardown();
+
 	/* The ack never covers what can't be read (root reads anything) */
 	if (geteuid() != 0) {
 		apply_fixture(OS_DEBIAN);
@@ -5520,7 +5548,7 @@ void test_prep_apply_refused(void)
 	idle_sibling();
 	put_file(PORTS_FILE "/x", "");
 	TEST_CHECK(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 2);
-	TEST_CHECK_(strstr(err, "cannot read /etc/mhvtl/fc-target-ports, so which ports are targets is unknown") != NULL,
+	TEST_CHECK_(strstr(err, "/etc/mhvtl/fc-target-ports") != NULL,
 		    "%s", err);
 	free(out);
 	apply_teardown();
@@ -6743,7 +6771,7 @@ void test_tmode_set(void)
  */
 void test_tmode_reset(void)
 {
-	char *out;
+	char *out, *line;
 
 	tmode_fixture();
 	put_file(HOST7_ACTIVE, "Initiator, Target\n");
@@ -6767,9 +6795,11 @@ void test_tmode_reset(void)
 	tmode_abort_after = 1;
 	tmode_online_after = 2;
 	TEST_CHECK(tmode_run(5000, &out) == 0);
-	TEST_CHECK_(strstr(out, FC_C " (host8): already a target") != NULL, "%s", out);
+	/* its whole line was in what had been flushed at the first settle */
+	line = strstr(out, FC_C " (host8): already a target");
+	TEST_CHECK_(line && strchr(line, '\n') &&
+		    (size_t)(strchr(line, '\n') - out) < tmode_logged, "%s", out);
 	free(out);
-	TEST_CHECK(tmode_logged > 0);
 	tmode_teardown();
 
 	/*

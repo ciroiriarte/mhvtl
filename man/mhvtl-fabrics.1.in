@@ -181,11 +181,13 @@ and would become an initiator: name it with \fB\-\-port\fR too (a
 port that only module-wide \fBdisabled\fR put in target mode, with no
 target in configfs and not in the \fBFC\fR record, needs
 \fB\-\-ack\-in\-use\-dual\fR instead); when
-\fI/etc/mhvtl/fc-target-ports\fR can't be read; when
+a file it needs, such as \fI/etc/mhvtl/fc-target-ports\fR or a
+\fI*.conf\fR of \fImodprobe.d\fR, is there but can't be read; when
 a WWPN of \fI/etc/mhvtl/fc-target-ports\fR is not named and no fc_host
 has it now (a failed probe, an HBA taken out), since the new file would
 leave it out and it would come back an initiator: bring it back and
-name it, or delete its line (print mode warns); when
+name it, or delete its line (print mode warns); the same for one in
+the \fBFC\fR record under module-wide \fBdisabled\fR; when
 the kernel can't be shown to have a per-host \fBqlini_mode\fR (see
 above); when \fBmhvtl-fc-target-mode.service\fR is not installed in
 \fI/usr/lib/systemd/system\fR or \fI/lib/systemd/system\fR; when a

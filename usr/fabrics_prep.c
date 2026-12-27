@@ -488,9 +488,18 @@ static void use_list(const struct uses *u, char *list, size_t len)
 			 i ? "; " : "", u->line[i]);
 }
 
+/* The first file read_all() found but couldn't read: prep_text() refuses */
+static char read_failed[PATHLEN];
+
+static void read_error(const char *path)
+{
+	if (!read_failed[0])
+		snprintf(read_failed, sizeof(read_failed), "%s", path);
+}
+
 /*
- * The file, malloc'd and NUL-terminated. NULL: empty (errno 0), or it
- * can't be opened or read to its end (errno)
+ * The file, malloc'd and NUL-terminated. NULL: empty, missing, or, with
+ * read_failed set, it can't be read to its end
  */
 static char *read_all(const char *path)
 {
@@ -499,15 +508,18 @@ static char *read_all(const char *path)
 	size_t	 len = 0, n;
 	char	 chunk[4096];
 
-	if (!fp)
+	if (!fp) {
+		if (errno != ENOENT)
+			read_error(path);
 		return NULL;
+	}
 	while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
 		char *nb = realloc(buf, len + n + 1);
 
 		if (!nb) {
 			free(buf);
 			fclose(fp);
-			errno = ENOMEM;
+			read_error(path);
 			return NULL;
 		}
 		buf = nb;
@@ -518,11 +530,10 @@ static char *read_all(const char *path)
 	if (ferror(fp)) {
 		free(buf);
 		fclose(fp);
-		errno = EIO;
+		read_error(path);
 		return NULL;
 	}
 	fclose(fp);
-	errno = 0;
 	return buf;
 }
 
@@ -1039,10 +1050,12 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
  * Whether it is still meant to be a target is unknown: print mode warns,
  * --apply refuses, as for a target port that is present but not named.
  * Bringing it back and naming it, or deleting its line, settles it.
+ * Likewise a port of the FC record under module-wide disabled (all_target):
+ * it was a target while it was there.
  */
 static void check_absent_listed(struct prep_plan *pl, FILE *out,
 				const struct prep_port *pp, int n,
-				const char *cur_ports)
+				const char *cur_ports, int all_target)
 {
 	char		 w[FAB_WWN_MAX], host[64];
 	const char	*l, *nl;
@@ -1060,6 +1073,18 @@ static void check_absent_listed(struct prep_plan *pl, FILE *out,
 			w);
 		refuse(pl, "%s is in " FAB_FC_TARGET_PORTS ", but no FC host has it now, so whether it is still a target port is unknown: bring it back and name it with --port too, or delete its line to let it be an initiator",
 		       w);
+	}
+	for (i = 0; all_target && i < pl->n_listed; i++) {
+		int k;
+
+		for (k = 0; k < n && strcmp(pp[k].wwn, pl->listed[i]); k++)
+			;
+		if (k < n || !fab_fc_host(pl->listed[i], host, sizeof(host)))
+			continue;
+		fprintf(out, "  warning: %s is in the FC record, but no FC host has it now; " FAB_FC_TARGET_PORTS " below leaves it out, so it would be an initiator when it is back\n",
+			pl->listed[i]);
+		refuse(pl, "%s is in the FC record of fabrics.conf, but no FC host has it now: bring it back and name it with --port too, or take it out of the FC record to let it be an initiator",
+		       pl->listed[i]);
 	}
 }
 
@@ -1277,12 +1302,15 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 	}
 	if (!prep_mkpath(p, "%s%s", fab_prep_root, FAB_FC_TARGET_PORTS))
 		cur_ports = read_all(p);
-	if (!cur_ports && errno && errno != ENOENT)
-		refuse(pl, "cannot read " FAB_FC_TARGET_PORTS ", so which ports are targets is unknown");
+	else
+		read_error(FAB_FC_TARGET_PORTS);
+	if (read_failed[0])
+		refuse(pl, "cannot read %s", read_failed);
 	rc = check_siblings(pl, out, pp, n, mode, cur_ports,
 			    errbuf, errlen);
 	if (!rc)
-		check_absent_listed(pl, out, pp, n, cur_ports);
+		check_absent_listed(pl, out, pp, n, cur_ports,
+				    !strcmp(mode, "disabled"));
 	free(cur_ports);
 	if (rc)
 		return -1;
@@ -1631,6 +1659,7 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 	if (!prep_mkpath(p, "%s/proc/self/mounts", fab_prep_root))
 		mounts = read_all(p);
 
+	read_failed[0] = '\0';
 	pl->listed = listed;
 	pl->n_listed = n_listed;
 	if (prepare_qla(pl, buf, pp, n, dist, pl->release, errbuf, errlen))
@@ -1663,6 +1692,8 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 				fprintf(buf, "note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
 		}
 	}
+	if (!ret && read_failed[0])
+		refuse(pl, "cannot read %s", read_failed);
 	if (!ret && pl->rebuild && pl->apply)
 		check_newer_kernel(pl);
 	if (!ret && (pl->n || pl->rebuild) && dist == DISTRO_UNKNOWN)
