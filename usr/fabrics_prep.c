@@ -488,6 +488,10 @@ static void use_list(const struct uses *u, char *list, size_t len)
 			 i ? "; " : "", u->line[i]);
 }
 
+/*
+ * The file, malloc'd and NUL-terminated. NULL: empty (errno 0), or it
+ * can't be opened or read to its end (errno)
+ */
 static char *read_all(const char *path)
 {
 	FILE	*fp = fopen(path, "re");
@@ -503,6 +507,7 @@ static char *read_all(const char *path)
 		if (!nb) {
 			free(buf);
 			fclose(fp);
+			errno = ENOMEM;
 			return NULL;
 		}
 		buf = nb;
@@ -510,7 +515,14 @@ static char *read_all(const char *path)
 		len += n;
 		buf[len] = '\0';
 	}
+	if (ferror(fp)) {
+		free(buf);
+		fclose(fp);
+		errno = EIO;
+		return NULL;
+	}
 	fclose(fp);
+	errno = 0;
 	return buf;
 }
 
@@ -886,17 +898,41 @@ static int in_ports_file(const char *text, const char *wwn)
 }
 
 /*
+ * Whether LIO has a target on the qla2xxx port wwn, enabled or not: its
+ * tcm_qla2xxx directory in configfs. None without the module. With the
+ * module but no readable configfs tree it is unknown and counts as one.
+ */
+static int qla_has_target(const char *wwn)
+{
+	char p[PATHLEN];
+
+	if (prep_mkpath(p, "%s/module/tcm_qla2xxx", sysfs_root))
+		return 1;
+	if (access(p, F_OK))
+		return errno != ENOENT;
+	if (access(cfs_root, R_OK | X_OK) ||
+	    prep_mkpath(p, "%s/qla2xxx/%s", cfs_root, wwn))
+		return 1;
+	return !access(p, F_OK) || errno != ENOENT;
+}
+
+/*
  * The qla2xxx ports not in pp keep, or get, the initiator role: dual mode
  * with their own qlini_mode left as it is. --apply refuses when one can't
  * be discovered, or is a target now (module-wide disabled, its own
  * qlini_mode disabled, or in fc-target-ports), which it would stop being.
+ * Module-wide disabled puts every port in target mode, also one nobody
+ * made a target: without a target in configfs, not in fc-target-ports and
+ * not in the FC record of fabrics.conf there is nothing to stop using, so
+ * it counts as a port whose use is unknown. The FC record matters when
+ * mhvtl-fabrics or tcm_qla2xxx isn't up: configfs has no target then.
  * When the module changes to dual (dual_change), what is behind them, or
  * that it is unknown, refuses too, unless --ack-in-use-dual accepts it;
  * that never covers incomplete discovery. An fc_host whose port name or
  * driver can't be read is an error in print mode too: -1, else 0.
  */
 static int check_siblings(struct prep_plan *pl, FILE *out,
-			  const struct prep_port *pp, int n, int dual_change,
+			  const struct prep_port *pp, int n, const char *mode,
 			  const char *cur_ports, char *errbuf, size_t errlen)
 {
 	char		 p[PATHLEN], v[64], l[PATHLEN], list[512], why[256];
@@ -906,13 +942,24 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
 	struct prep_port q;
 	struct uses	*u;
 	ssize_t		 k;
-	int		 i, unknown, ret = 0;
+	int		 i, idle, target, unknown, ret = 0;
+	int		 dual_change = strcmp(mode, "dual") != 0;
+	int		 all_target = !strcmp(mode, "disabled");
 
 	if (prep_mkpath(p, "%s/class/fc_host", sysfs_root) || !(d = opendir(p))) {
 		prep_set_err(errbuf, errlen, "cannot list %s/class/fc_host", sysfs_root);
 		return -1;
 	}
-	while ((e = readdir(d)) && !pl->refuse[0]) {
+	while (!pl->refuse[0]) {
+		errno = 0;
+		e = readdir(d);
+		if (!e && errno) {
+			prep_set_err(errbuf, errlen, "cannot list %s/class/fc_host",
+				     sysfs_root);
+			ret = -1;
+		}
+		if (!e)
+			break;
 		if (e->d_name[0] == '.')
 			continue;
 		memset(&q, 0, sizeof(q));
@@ -934,8 +981,15 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
 			continue;
 		if (discover(&q, pl->refuse, sizeof(pl->refuse)))
 			break;
-		if (in_ports_file(cur_ports, q.wwn) ||
+		target = in_ports_file(cur_ports, q.wwn) ||
+			 (all_target && is_listed(q.wwn, pl->listed, pl->n_listed));
+		idle = 0;
+		if (!target &&
 		    fabric_qla2xxx.check_port(q.wwn, reason, sizeof(reason)) >= 0) {
+			idle = all_target && !qla_has_target(q.wwn);
+			target = !idle;
+		}
+		if (target) {
 			refuse(pl, "%s (%s, PCI %s) is a target now and would become an initiator: name it with --port too, or stop using it as a target first",
 			       q.wwn, q.host, q.pci);
 			break;
@@ -950,6 +1004,10 @@ static int check_siblings(struct prep_plan *pl, FILE *out,
 		use_port(u, &q);
 		use_list(u, list, sizeof(list));
 		unknown = port_unknown(&q, u, why, sizeof(why));
+		if (idle && unknown >= 0) {
+			snprintf(why, sizeof(why), "in target mode without a target");
+			unknown = 1;
+		}
 		if (u->err[0])
 			refuse(pl, "%s: cannot read %s, so what uses it is unknown",
 			       q.wwn, u->err);
@@ -1219,7 +1277,9 @@ static int prepare_qla(struct prep_plan *pl, FILE *out, struct prep_port *pp, in
 	}
 	if (!prep_mkpath(p, "%s%s", fab_prep_root, FAB_FC_TARGET_PORTS))
 		cur_ports = read_all(p);
-	rc = check_siblings(pl, out, pp, n, strcmp(mode, "dual") != 0, cur_ports,
+	if (!cur_ports && errno && errno != ENOENT)
+		refuse(pl, "cannot read " FAB_FC_TARGET_PORTS ", so which ports are targets is unknown");
+	rc = check_siblings(pl, out, pp, n, mode, cur_ports,
 			    errbuf, errlen);
 	if (!rc)
 		check_absent_listed(pl, out, pp, n, cur_ports);
@@ -1571,12 +1631,8 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 	if (!prep_mkpath(p, "%s/proc/self/mounts", fab_prep_root))
 		mounts = read_all(p);
 
-	/*
-	 * listed (the FC record and --port) no longer changes the plan: qla2xxx
-	 * ports not in ports stay initiators under dual mode
-	 */
-	(void)listed;
-	(void)n_listed;
+	pl->listed = listed;
+	pl->n_listed = n_listed;
 	if (prepare_qla(pl, buf, pp, n, dist, pl->release, errbuf, errlen))
 		ret = 2;
 	if (!ret)

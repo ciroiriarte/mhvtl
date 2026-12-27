@@ -5283,9 +5283,33 @@ void test_prep_apply_refused_nvme(void)
 	apply_teardown();
 }
 
+/*
+ * Module-wide disabled, with LIO's tcm_qla2xxx up: host8 (FC_C), not
+ * listed, is in target mode; fc-prepare gets host7 (FC_B) only
+ */
+static void idle_sibling(void)
+{
+	put_file("sys/module/qla2xxx/parameters/qlini_mode", "disabled\n");
+	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
+	put_file("target/qla2xxx/" FC_B "/tpgt_1/enable", "1\n");
+	fake_fc_host("host8", FC_C, "qla2xxx");
+	prep_pci_id("host8", "0x1077\n", "0x2031\n");
+}
+
+/* --apply for FC_B alone, a target now that --ack-dedicated accepts */
+static int apply_acked(unsigned int flags, char **text)
+{
+	apply_flags = flags;
+	n_apply_ack = 1;
+	snprintf(apply_ack[0], FAB_WWN_MAX, "%s", FC_B);
+	return apply_ports(PORTS_B, 1, PORTS_B, 1, text);
+}
+
 /* Ports a change would reach beyond the listed ones, other refusals */
 void test_prep_apply_refused(void)
 {
+	int	 loaded;
+	char	 dir[600];
 	static const char listed[][FAB_WWN_MAX] = { FC_B, FC_C };
 	char *out;
 
@@ -5410,6 +5434,105 @@ void test_prep_apply_refused(void)
 	put_file("sys/class/scsi_host/host8/qlini_mode", "disabled\n");
 	put_file("sys/module/tcm_qla2xxx/refcnt", "1\n");
 	expect_refused(FC_C " (host8, PCI 0000:08:00.0) is a target now and would become an initiator");
+	apply_teardown();
+
+	/*
+	 * Module-wide disabled puts host8 in target mode too, but it has no
+	 * target (VM 159, 2026-12-26): nothing to stop using, so
+	 * --ack-in-use-dual lets it become an initiator
+	 */
+	apply_fixture(OS_DEBIAN);
+	idle_sibling();
+	TEST_CHECK(apply_acked(0, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) would change to dual mode: in target mode without a target, so what sits behind it is unknown; --ack-in-use-dual accepts that") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(untouched() && holds(MANIFEST, NULL));
+	TEST_CHECK_(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 0, "%s", err);
+	TEST_CHECK_(strstr(out, "  --ack-in-use-dual: " FC_C " (host8, PCI 0000:08:00.0) changes to dual mode: in target mode without a target, so what sits behind it is unknown\n") != NULL,
+		    "%s", out);
+	free(out);
+	TEST_CHECK(holds(PORTS_FILE, PORTS_HDR FC_B "\n"));
+	apply_teardown();
+
+	/* It has a target, or that can't be told: refused also with the ack */
+	apply_fixture(OS_DEBIAN);
+	idle_sibling();
+	put_file("target/qla2xxx/" FC_C "/tpgt_1/enable", "0\n");
+	TEST_CHECK(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) is a target now and would become an initiator") != NULL,
+		    "%s", err);
+	free(out);
+	TEST_CHECK(untouched());
+	apply_teardown();
+
+	apply_fixture(OS_DEBIAN);
+	idle_sibling();
+	snprintf(cfs_root, sizeof(cfs_root), "%s/no-configfs", root);
+	TEST_CHECK(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) is a target now") != NULL,
+		    "%s", err);
+	free(out);
+	apply_teardown();
+
+	/*
+	 * In the FC record but left out by --port, mhvtl-fabrics stopped so no
+	 * target in configfs, tcm_qla2xxx loaded or not: still a target port
+	 */
+	for (loaded = 0; loaded < 2; loaded++) {
+		apply_fixture(OS_DEBIAN);
+		idle_sibling();
+		if (!loaded) {
+			del_file("sys/module/tcm_qla2xxx/refcnt");
+			snprintf(dir, sizeof(dir), "%s/sys/module/tcm_qla2xxx", root);
+			TEST_ASSERT(rmdir(dir) == 0);
+		}
+		apply_flags = FAB_PREP_ACK_IN_USE_DUAL;
+		n_apply_ack = 1;
+		snprintf(apply_ack[0], FAB_WWN_MAX, "%s", FC_B);
+		TEST_CHECK(apply_ports(PORTS_B, 1, PORTS_BC, 2, &out) == 2);
+		TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) is a target now") != NULL,
+			    "loaded %d: %s", loaded, err);
+		free(out);
+		TEST_CHECK(untouched());
+		apply_teardown();
+	}
+
+	/* The ack never covers what can't be read (root reads anything) */
+	if (geteuid() != 0) {
+		apply_fixture(OS_DEBIAN);
+		idle_sibling();
+		put_file("sys/devices/pci0000:00/0000:08:00.0/host8/rport-8:0-0/.keep", "");
+		snprintf(dir, sizeof(dir), "%s/sys/devices/pci0000:00/0000:08:00.0/host8/rport-8:0-0",
+			 root);
+		TEST_ASSERT(chmod(dir, 0) == 0);
+		TEST_CHECK(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 2);
+		TEST_CHECK_(strstr(err, "rport-8:0-0: Permission denied, so what uses it is unknown") != NULL,
+			    "%s", err);
+		free(out);
+		TEST_CHECK(untouched());
+		TEST_ASSERT(chmod(dir, 0755) == 0);
+		apply_teardown();
+	}
+
+	/* fc-target-ports there but unreadable (a directory): not "no ports" */
+	apply_fixture(OS_DEBIAN);
+	idle_sibling();
+	put_file(PORTS_FILE "/x", "");
+	TEST_CHECK(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 2);
+	TEST_CHECK_(strstr(err, "cannot read /etc/mhvtl/fc-target-ports, so which ports are targets is unknown") != NULL,
+		    "%s", err);
+	free(out);
+	apply_teardown();
+
+	/* Listed at an earlier --apply: refused also with the ack */
+	apply_fixture(OS_DEBIAN);
+	idle_sibling();
+	put_file(PORTS_FILE, PORTS_HDR FC_C "\n");
+	TEST_CHECK(apply_acked(FAB_PREP_ACK_IN_USE_DUAL, &out) == 2);
+	TEST_CHECK_(strstr(err, FC_C " (host8, PCI 0000:08:00.0) is a target now") != NULL,
+		    "%s", err);
+	free(out);
 	apply_teardown();
 
 	/* An FC port no target driver takes */
@@ -6526,6 +6649,8 @@ static void tmode_hook(const char *at)
 	}
 	if (strcmp(at, "settle:host7"))
 		return;
+	if (!tmode_settles)
+		tmode_logged = tmode_len;
 	++tmode_settles;
 	if (tmode_settles == tmode_abort_after) {
 		put_file(HOST7_ABORTS, "1\n");
@@ -6632,6 +6757,19 @@ void test_tmode_reset(void)
 	free(out);
 	/* Counted at 3, Offline until 6, then 2 s quiet */
 	TEST_CHECK_(tmode_settles > 6 + 15, "settles %d", tmode_settles);
+	tmode_teardown();
+
+	/* The port before it is logged before the wait for the reset */
+	tmode_fixture();
+	put_file(HOST8_MODE, "disabled\n");
+	put_file(PORTS_FILE, PORTS_HDR FC_C "\n" FC_B "\n");
+	tmode_reset = 1;
+	tmode_abort_after = 1;
+	tmode_online_after = 2;
+	TEST_CHECK(tmode_run(5000, &out) == 0);
+	TEST_CHECK_(strstr(out, FC_C " (host8): already a target") != NULL, "%s", out);
+	free(out);
+	TEST_CHECK(tmode_logged > 0);
 	tmode_teardown();
 
 	/*

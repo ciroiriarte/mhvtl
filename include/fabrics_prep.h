@@ -41,6 +41,9 @@ struct prep_plan {
 	/* --ack-dedicated: ports whose unknown use the admin vouches for */
 	const char	(*ack)[FAB_WWN_MAX];
 	int		n_ack;
+	/* The FC record of fabrics.conf, and --port */
+	const char	(*listed)[FAB_WWN_MAX];
+	int		n_listed;
 	int		n;
 	struct {
 		char	 path[128];	/* as printed: /etc/... */

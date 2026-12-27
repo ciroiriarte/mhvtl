@@ -177,7 +177,11 @@ directory of that chain, its \fBport_state\fR, or \fI/sys/class/nvme\fR
 can't be read, which no acknowledgement covers; when a \fBqla2xxx\fR
 port not named is a target now (module-wide \fBdisabled\fR, its own
 \fBqlini_mode\fR \fBdisabled\fR, or in \fI/etc/mhvtl/fc-target-ports\fR)
-and would become an initiator: name it with \fB\-\-port\fR too; when
+and would become an initiator: name it with \fB\-\-port\fR too (a
+port that only module-wide \fBdisabled\fR put in target mode, with no
+target in configfs and not in the \fBFC\fR record, needs
+\fB\-\-ack\-in\-use\-dual\fR instead); when
+\fI/etc/mhvtl/fc-target-ports\fR can't be read; when
 a WWPN of \fI/etc/mhvtl/fc-target-ports\fR is not named and no fc_host
 has it now (a failed probe, an HBA taken out), since the new file would
 leave it out and it would come back an initiator: bring it back and
@@ -229,11 +233,10 @@ its target. From \fBdual\fR with \fBactive_mode\fR \fBInitiator\fR,
 as at boot, or from \fBexclusive\fR, \fBqla2xxx\fR only records the
 mode, and the port stays an initiator until \fBapply\fR enables its
 target, which resets the adapter. Hosts
-not listed are never touched. There is no way back at run time: writing
-\fBdual\fR to the \fBqlini_mode\fR of a port whose target was removed
-does not make it an initiator again (its \fBactive_mode\fR reads
-\fBunknown\fR); delete its line from
-\fI/etc/mhvtl/fc-target-ports\fR and reboot, or reload \fBqla2xxx\fR.
+not listed are never touched. Writing \fBdual\fR to the \fBqlini_mode\fR of a port whose target was
+removed does not make it an initiator again (its \fBactive_mode\fR
+reads \fBunknown\fR): delete its line from
+\fI/etc/mhvtl/fc-target-ports\fR, then reboot or reload \fBqla2xxx\fR.
 A listed port not found, a missing,
 unreadable or unwritable attribute, or a read-back mismatch is logged
 and the exit status is 1, after the other ports were handled; running it
