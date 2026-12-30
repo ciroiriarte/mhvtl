@@ -863,11 +863,15 @@ static int fence_acl(struct run *r, const char *tpg, const char *acl)
 
 /* ---- remove ---- */
 
+/* Why remove kept an FC target */
+#define KEPT_SESSION	1	/* ACLs of initiators still logged in */
+#define KEPT_STUCK	2	/* a fence step that never returned */
+
 /*
  * FC: unmap every ACL, unlink every TPG LUN, so the backstores are free
  * whatever the sessions do; then end the sessions where the fabric can
  * (enable=0), remove the ACLs no session holds, and the TPG once empty.
- * 1 when ACLs (and so the TPG) were kept, 0 when the target is gone.
+ * 0 when the target is gone, else why it was kept: KEPT_*.
  */
 static int remove_fc_target(struct run *r, const char *tgt, const char *tpg)
 {
@@ -879,8 +883,8 @@ static int remove_fc_target(struct run *r, const char *tgt, const char *tpg)
 	time_t			 deadline;
 	int			 kept = 0, disable;
 
-	if (marker_find(&r->o, tpg, "-") >= 0)	/* a TPG step never returned */
-		return 1;
+	if (marker_find(&r->o, tpg, "-") >= 0)
+		return KEPT_STUCK;
 	if (!mkpath(p, "%s/acls", tpg) && (d = opendir(p))) {
 		while ((e = readdir(d)))
 			if (e->d_name[0] != '.' &&
@@ -920,21 +924,105 @@ static int remove_fc_target(struct run *r, const char *tgt, const char *tpg)
 			    mkpath(ap, "%s/%s", p, e->d_name) || !is_dir(ap))
 				continue;
 			snprintf(acl, sizeof(acl), "%s", e->d_name);
-			if (marker_find(&r->o, tpg, acl) >= 0 ||
-			    !session_gone(ops, tpg, acl, deadline) ||
-			    rmdir_acl(r, tpg, acl))
-				kept = 1;
+			if (marker_find(&r->o, tpg, acl) >= 0)
+				kept |= KEPT_STUCK;
+			else if (!session_gone(ops, tpg, acl, deadline) ||
+				 rmdir_acl(r, tpg, acl))
+				kept |= KEPT_SESSION;
 		}
 		closedir(d);
 	}
 	if (kept)
-		return 1;
+		return kept;
 	cfs_rmdir(tpg);
 	cfs_rmdir(tgt);
 	return 0;
 }
 
-/* 0, or 1 when an FC target was kept with ACLs of live sessions */
+/* Whether path is known not to exist; any other lstat() error is no proof */
+static int is_gone(const char *path)
+{
+	struct stat	st;
+
+	return lstat(path, &st) && (errno == ENOENT || errno == ENOTDIR);
+}
+
+/*
+ * Whether a fence step that never returned is done after all: the object
+ * it removes is gone (or the TPG reads disabled)
+ */
+static int marker_done(const char *tpg, const char *acl, const char *step)
+{
+	char		p[PATHLEN], v[16];
+	unsigned	lun;
+
+	if (!strcmp(step, "rmdir"))
+		return !mkpath(p, "%s/acls/%s", tpg, acl) && is_gone(p);
+	if (sscanf(step, "unmap:lun_%u", &lun) == 1)
+		return !mkpath(p, "%s/acls/%s/lun_%u", tpg, acl, lun) &&
+		       is_gone(p);
+	if (sscanf(step, "unlink:lun_%u", &lun) == 1)
+		return !mkpath(p, "%s/lun/lun_%u", tpg, lun) && is_gone(p);
+	if (!strcmp(step, "disable"))
+		return is_gone(tpg) ||
+		       (!mkpath(p, "%s/enable", tpg) &&
+			!cfs_read(p, v, sizeof(v)) && !strcmp(v, "0"));
+	return 0;
+}
+
+/*
+ * The fence markers of r's fabric left by an earlier run: drop those whose
+ * step is done after all, or that --force-clear names; the rest stay, and
+ * their ACL (or TPG, for acl "-") is left alone as fence_stuck
+ */
+static int recheck_markers(struct run *r, char *errbuf, size_t errlen)
+{
+	struct owned	*o = &r->o;
+	size_t		 flen = strlen(r->ops->name);
+	int		 i, changed = 0;
+
+	for (i = 0; i < o->n_marker; i++) {
+		char	tpg_r[STATE_LINE], acl[STATE_LINE], tpg[PATHLEN];
+		char	want[64];
+		const char *step = marker_step(o, i);
+
+		if (sscanf(o->marker[i] + strlen(MARKER), "%255s %255s", tpg_r,
+			   acl) != 2 || strncmp(tpg_r, r->ops->name, flen) ||
+		    tpg_r[flen] != '/' ||
+		    mkpath(tpg, "%s/%s", cfs_root, tpg_r))
+			continue;
+		snprintf(want, sizeof(want), "/%s/", fab_force_clear_wwn);
+		if ((fab_force_clear_wwn[0] && strstr(tpg_r, want) &&
+		     !strcmp(acl, fab_force_clear_acl)) ||
+		    marker_done(tpg, acl, step)) {
+			marker_drop(o, i--);
+			changed = 1;
+		}
+	}
+	if (changed && state_write(r, o, 0)) {
+		set_err(errbuf, errlen, "cannot write %s: %s", fab_state_path,
+			strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+/* The first fence marker of r's fabric, "<tpg> <acl> <step>", or NULL */
+static const char *fabric_marker(const struct run *r)
+{
+	size_t	flen = strlen(r->ops->name);
+	int	i;
+
+	for (i = 0; i < r->o.n_marker; i++) {
+		const char *m = r->o.marker[i] + strlen(MARKER);
+
+		if (!strncmp(m, r->ops->name, flen) && m[flen] == '/')
+			return m;
+	}
+	return NULL;
+}
+
+/* 0, or KEPT_* when an FC target was kept */
 static int remove_target(struct run *r, const char *wwn)
 {
 	const struct fabric_ops	*ops = r->ops;
@@ -1000,6 +1088,11 @@ int fab_remove(const struct fabric_ops *ops, const struct fab_conf *conf,
 		ret = -1;
 		goto out;
 	}
+	/* An earlier run may have ended between a step and its marker */
+	if (ops->fence && recheck_markers(r, errbuf, errlen)) {
+		ret = -1;
+		goto out;
+	}
 	memset(left, 0, sizeof(left));
 	for (i = 0; i < o->n; i++)
 		left[i] = (char)remove_target(r, o->wwn[i]);
@@ -1034,9 +1127,15 @@ int fab_remove(const struct fabric_ops *ops, const struct fab_conf *conf,
 			goto out;
 		}
 		if (kept) {
-			set_err(errbuf, errlen,
-				"%s: kept the empty ACLs of initiators still logged in; the backstores are unlinked",
-				ops->name);
+			const char *stuck = fabric_marker(r);
+
+			set_err(errbuf, errlen, "%s: %s%s%s%s", ops->name,
+				kept & KEPT_SESSION ?
+				"kept the empty ACLs of initiators still logged in; their backstores are unlinked" : "",
+				kept == (KEPT_SESSION | KEPT_STUCK) ? "; " : "",
+				kept & KEPT_STUCK ?
+				"kept a target whose fence step never returned: " : "",
+				kept & KEPT_STUCK && stuck ? stuck : "");
 			ret = 1;
 		}
 		goto out;
@@ -2053,66 +2152,6 @@ static int apply_run(struct run *r, const struct fab_conf *conf,
 		if (n_left < 0 || (n_left != n_all &&
 		    fab_firewall_load(dir, conf, left, n_left, errbuf, errlen)))
 			return -1;
-	}
-	return 0;
-}
-
-/*
- * Whether a fence step that never returned is done after all: the object
- * it removes is gone (or the TPG reads disabled)
- */
-static int marker_done(const char *tpg, const char *acl, const char *step)
-{
-	char		p[PATHLEN], v[16];
-	unsigned	lun;
-
-	if (!strcmp(step, "rmdir"))
-		return !mkpath(p, "%s/acls/%s", tpg, acl) && !is_dir(p);
-	if (sscanf(step, "unmap:lun_%u", &lun) == 1)
-		return !mkpath(p, "%s/acls/%s/lun_%u", tpg, acl, lun) &&
-		       !is_dir(p);
-	if (sscanf(step, "unlink:lun_%u", &lun) == 1)
-		return !mkpath(p, "%s/lun/lun_%u", tpg, lun) && !is_dir(p);
-	if (!strcmp(step, "disable"))
-		return !is_dir(tpg) ||
-		       (!mkpath(p, "%s/enable", tpg) &&
-			!cfs_read(p, v, sizeof(v)) && !strcmp(v, "0"));
-	return 0;
-}
-
-/*
- * The fence markers of r's fabric left by an earlier run: drop those whose
- * step is done after all, or that --force-clear names; the rest stay, and
- * their ACL (or TPG, for acl "-") is left alone as fence_stuck
- */
-static int recheck_markers(struct run *r, char *errbuf, size_t errlen)
-{
-	struct owned	*o = &r->o;
-	size_t		 flen = strlen(r->ops->name);
-	int		 i, changed = 0;
-
-	for (i = 0; i < o->n_marker; i++) {
-		char	tpg_r[STATE_LINE], acl[STATE_LINE], tpg[PATHLEN];
-		char	want[64];
-		const char *step = marker_step(o, i);
-
-		if (sscanf(o->marker[i] + strlen(MARKER), "%255s %255s", tpg_r,
-			   acl) != 2 || strncmp(tpg_r, r->ops->name, flen) ||
-		    tpg_r[flen] != '/' ||
-		    mkpath(tpg, "%s/%s", cfs_root, tpg_r))
-			continue;
-		snprintf(want, sizeof(want), "/%s/", fab_force_clear_wwn);
-		if ((fab_force_clear_wwn[0] && strstr(tpg_r, want) &&
-		     !strcmp(acl, fab_force_clear_acl)) ||
-		    marker_done(tpg, acl, step)) {
-			marker_drop(o, i--);
-			changed = 1;
-		}
-	}
-	if (changed && state_write(r, o, 0)) {
-		set_err(errbuf, errlen, "cannot write %s: %s", fab_state_path,
-			strerror(errno));
-		return -1;
 	}
 	return 0;
 }

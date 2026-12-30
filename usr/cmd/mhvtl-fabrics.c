@@ -44,8 +44,8 @@ static void usage(const char *prog)
 		"           FC: wait this long for an initiator's session to end\n"
 		"           before removing its fenced ACL (default 30)\n"
 		"  --force-clear WWPN ACL\n"
-		"           apply: drop the fence marker of this port and ACL\n"
-		"           (\"-\" for the port's TPG) and reconcile it again\n",
+		"           apply, remove: drop the fence marker of this port and\n"
+		"           ACL (\"-\" for the port's TPG) and reconcile it again\n",
 		prog);
 }
 

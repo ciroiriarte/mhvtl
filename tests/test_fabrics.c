@@ -3346,6 +3346,60 @@ void test_fence_marker(void)
 	fc_teardown();
 }
 
+/* A remove that ended between a step and its marker: the next one goes on */
+void test_remove_marker_retry(void)
+{
+	char	p[1024];
+
+	fc_setup();
+	fc_two_initiators();
+	fakefc_disable = 1;
+	fab_fence_timeout = 0;
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+
+	/* I2's ACL is stuck and I1 is logged in: both are reported */
+	put_state("fakefc " FC_A "\nin progress: fakefc/" FC_A "/tpgt_1 "
+		  FC_I2 " rmdir\n");
+	fakefc_session = 1;
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(strstr(err, "still logged in") &&
+		    strstr(err, "never returned: fakefc/" FC_A "/tpgt_1 " FC_I2 " rmdir"),
+		    "error: %s", err);
+	TEST_CHECK(exists(ACLDIR(FC_I2) "/lun_1%s%s", "", ""));
+	fakefc_session = 0;
+	unlink(state);
+	put_state("fakefc " FC_A "\n");
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+
+	/* The TPG still reads enabled: the step may hang, leave it alone */
+	put_state("fakefc " FC_A "\nin progress: fakefc/" FC_A "/tpgt_1 - disable\n");
+	TEST_CHECK(fab_remove_all(&conf, err, sizeof(err)) == 1);
+	TEST_CHECK_(strstr(err, "never returned: fakefc/" FC_A "/tpgt_1 - disable") &&
+		    !strstr(err, "logged in"), "error: %s", err);
+	TEST_CHECK(exists("fakefc/%s/tpgt_1/lun/lun_10%s", FC_A, ""));
+	TEST_CHECK_(strstr(state_text(), "in progress: ") != NULL,
+		    "state: %s", state_text());
+
+	/* --force-clear names it */
+	strcpy(fab_force_clear_wwn, FC_A);
+	strcpy(fab_force_clear_acl, "-");
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+	fab_force_clear_wwn[0] = fab_force_clear_acl[0] = '\0';
+
+	/* The disable is done, only its marker is left */
+	TEST_ASSERT_(fab_apply_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	snprintf(p, sizeof(p), "echo 0 > %s/fakefc/" FC_A "/tpgt_1/enable",
+		 cfs_root);
+	TEST_ASSERT(system(p) == 0);
+	put_state("fakefc " FC_A "\nin progress: fakefc/" FC_A "/tpgt_1 - disable\n");
+	TEST_CHECK_(fab_remove_all(&conf, err, sizeof(err)) == 0, "%s", err);
+	TEST_CHECK(!exists("fakefc/%s%s", FC_A, ""));
+	TEST_CHECK(access(state, F_OK) != 0);
+	fc_teardown();
+}
+
 #define REG_FC2	REG("fakefc Node: " FC_I2)
 
 void test_exit_precedence(void)
@@ -4406,6 +4460,7 @@ TEST_LIST = {
 	{ "fence_revoke_one_library", test_fence_revoke_one_library },
 	{ "remove_live_session", test_remove_live_session },
 	{ "fence_marker", test_fence_marker },
+	{ "remove_marker_retry", test_remove_marker_retry },
 	{ "exit_precedence", test_exit_precedence },
 	{ "qla_valid_wwn", test_qla_valid_wwn },
 	{ "qla_modes", test_qla_modes },

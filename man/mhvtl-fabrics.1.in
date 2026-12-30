@@ -144,7 +144,8 @@ How long to wait for an FC initiator's session to end before its fenced ACL
 is removed, 0 to 3600, default 30. See \fBFIBRE CHANNEL\fR.
 .TP
 .BI \-\-force\-clear " wwpn acl"
-For \fBapply\fR: drop the fence marker of FC port \fIwwpn\fR and ACL
+For \fBapply\fR and \fBremove\fR: drop the fence marker of FC port
+\fIwwpn\fR and ACL
 \fIacl\fR (\fB\-\fR for the port's target itself) and reconcile it again.
 Only once the step it names is known to have ended.
 .SH EXIT STATUS
@@ -175,7 +176,8 @@ target whose fence step never returned. \fBmhvtl-fabrics.service\fR
 counts it as success, so the other ports keep serving.
 \fBremove\fR: the backstores were unlinked, but FC targets with the empty
 ACLs of initiators still logged in were kept, and stay in the state file
-for the next \fBremove\fR or \fBapply\fR.
+for the next \fBremove\fR or \fBapply\fR. A target whose fence step never
+returned is kept as it is.
 .PP
 When several apply, \fBapply\fR exits with the first of 1, 3, 4.
 .SH FIBRE CHANNEL
