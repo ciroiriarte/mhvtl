@@ -623,10 +623,10 @@ static int os_value(const char *text, const char *key, char *v, size_t len)
 
 /*
  * Debian, Ubuntu and Proxmox VE rebuild the initrd with update-initramfs;
- * RHEL and its rebuilds, Fedora and SUSE with dracut. *el9: RHEL 9 or a
- * rebuild, whose kernel builds no FC target module.
+ * RHEL and its rebuilds, Fedora and SUSE with dracut. *el: 8, 9 or 10 on
+ * that RHEL or a rebuild, whose kernel builds no FC target module; else 0.
  */
-static enum distro get_distro(char *name, size_t len, int *el9)
+static enum distro get_distro(char *name, size_t len, int *el)
 {
 	static const char *const dracut[] = {
 		"rhel", "fedora", "centos", "suse", "opensuse", "sles",
@@ -637,7 +637,7 @@ static enum distro get_distro(char *name, size_t len, int *el9)
 	enum distro	 d = DISTRO_UNKNOWN;
 	size_t		 i;
 
-	*el9 = 0;
+	*el = 0;
 	snprintf(name, len, "unknown distribution");
 	if (prep_mkpath(p, "%s/etc/os-release", fab_prep_root) ||
 	    !(text = read_all(p))) {
@@ -658,8 +658,8 @@ static enum distro get_distro(char *name, size_t len, int *el9)
 		if (has_word(ids, dracut[i]))
 			d = DISTRO_DRACUT;
 	if (has_word(ids, "rhel") && !os_value(text, "VERSION_ID", v, sizeof(v)) &&
-	    atoi(v) == 9)
-		*el9 = 1;
+	    atoi(v) >= 8 && atoi(v) <= 10)
+		*el = atoi(v);
 	free(text);
 	return d;
 }
@@ -1637,7 +1637,7 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 	char			 name[128], p[PATHLEN];
 	char			 path[PATHLEN], warn[512], *text = NULL;
 	enum distro		 dist;
-	int			 i, k, el9, ret = 0, qla = 0, other = 0;
+	int			 i, k, el, ret = 0, qla = 0, other = 0;
 	size_t			 len = 0;
 	FILE			*buf;
 
@@ -1678,7 +1678,7 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 	}
 	read_failed[0] = '\0';
 	kernel_release(pl->release, sizeof(pl->release));
-	dist = pl->dist = get_distro(name, sizeof(name), &el9);
+	dist = pl->dist = get_distro(name, sizeof(name), &el);
 	fprintf(buf, "kernel %s, %s: %s\n", pl->release, name,
 		dist == DISTRO_DEBIAN ? "initrd by update-initramfs" :
 		dist == DISTRO_DRACUT ? "initrd by dracut" :
@@ -1715,8 +1715,9 @@ int prep_text(const char (*ports)[FAB_WWN_MAX], int n,
 		if (module_path(pl->release, "tcm_qla2xxx", path, sizeof(path)) > 0) {
 			fprintf(buf, "note: tcm_qla2xxx is not built for kernel %s\n",
 				pl->release);
-			if (el9)
-				fprintf(buf, "note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
+			if (el)
+				fprintf(buf, "note: EL%d kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n",
+					el);
 		}
 	}
 	if (!ret && pl->rebuild && pl->apply)

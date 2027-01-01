@@ -4451,11 +4451,17 @@ void test_prep_qla_disabled(void)
 /*
  * An unlisted qla2xxx sibling changes nothing: it stays initiator under
  * dual mode. Below 6.19 no FC-Tape line, a note instead; no tcm_qla2xxx
- * built, and on EL9 how to get it.
+ * built, and on EL8 to EL10 how to get it.
  */
 void test_prep_qla_dual(void)
 {
-	char *out;
+	static const struct { const char *version, *note; } el[] = {
+		{ "8.10", "note: EL8 kernels build no FC target modules; " },
+		{ "10.1", "note: EL10 kernels build no FC target modules; " },
+		{ "11.0", NULL },
+	};
+	char os[128], *out;
+	int  i;
 
 	prep_qla("enabled\n", NULL, OS_ROCKY);
 	fake_fc_host("host8", FC_C, "qla2xxx");
@@ -4476,6 +4482,24 @@ void test_prep_qla_dual(void)
 		"note: tcm_qla2xxx is not built for kernel 5.14.0-503.el9.x86_64\n"
 		"note: EL9 kernels build no FC target modules; build tcm_qla2xxx as a kmod from the matching kernel SRPM (CONFIG_TCM_QLA2XXX=m)\n");
 	prep_teardown();
+
+	/* The same for EL8 and EL10, not for a release nobody has checked */
+	for (i = 0; i < (int)(sizeof(el) / sizeof(el[0])); i++) {
+		snprintf(os, sizeof(os),
+			 "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"%s\"\n",
+			 el[i].version);
+		prep_qla("enabled\n", NULL, os);
+		strcpy(fab_kernel_release, "0.0.0-el");
+		put_file("lib/modules/0.0.0-el/modules.dep",
+			 "kernel/drivers/scsi/qla2xxx/qla2xxx.ko.xz:\n");
+		TEST_CHECK_(prep_run(PORTS_B, 1, &out) == 0, "%s", err);
+		TEST_CHECK_(strstr(out, "note: tcm_qla2xxx is not built for kernel 0.0.0-el\n") &&
+			    (el[i].note ? !!strstr(out, el[i].note) :
+			     !strstr(out, "kernels build no FC")),
+			    "%s: %s", el[i].version, out);
+		free(out);
+		prep_teardown();
+	}
 
 	/* Already dual with the files set: the port's own mode only, now */
 	prep_qla("dual\n", "enabled", OS_DEBIAN);
