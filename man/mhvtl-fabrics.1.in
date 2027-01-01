@@ -1,3 +1,4 @@
+'\" t
 .TH mhvtl-fabrics "1" "@MONTH@ @YEAR@" "mhvtl @VERSION@" "User Commands"
 .SH NAME
 mhvtl-fabrics \- export mhvtl devices to remote initiators over iSCSI
@@ -144,7 +145,7 @@ The initrd tool follows \fI/etc/os-release\fR: \fBupdate-initramfs \-u\fR
 on Debian, Ubuntu and Proxmox VE, \fBdracut \-f\fR on RHEL and its
 rebuilds, Fedora and SUSE; both otherwise. Notes cover the kernel: below
 7.0 (\fBtcm_qla2xxx\fR \fBremove\fR), below 6.19 (no FC-Tape), and a
-kernel without \fBtcm_qla2xxx\fR (EL9, see \fBFIBRE CHANNEL\fR).
+kernel without \fBtcm_qla2xxx\fR (EL, see \fBFIBRE CHANNEL\fR).
 A port whose WWPN no fc_host has, or whose chain (SCSI host, PCI
 function, driver, PCI ID) can't be read, refuses the whole run with exit
 2 and prints nothing.
@@ -482,10 +483,42 @@ Works, but a target toggle hung in \fBtcm_qla2xxx_free_session\fR() on
 6.12, so \fBremove\fR doesn't write \fBenable=0\fR and keeps the empty
 ACLs of initiators still logged in; \fBstatus\fR warns.
 .TP
-.B EL9 (5.14)
+.B EL8 (4.18), EL9 (5.14) and EL10 (6.12)
 No FC target modules are built. Build \fBtcm_qla2xxx\fR as a kmod from
 the source RPM of the running kernel, with
 \fBCONFIG_TCM_QLA2XXX=m\fR.
+.PP
+FC target modules in the x86_64 distribution kernels, January 2027. All of
+them have \fBtarget_core_user\fR. "FC-Tape" and "Ends" (\fBremove\fR ends the sessions) are for
+\fBtcm_qla2xxx\fR and follow from the kernel version (6.19 and 7.0).
+This lists what is shipped, not what was tested: the hardware tests ran on
+the Proxmox VE 7.3 kernel.
+.PP
+.TS
+l l c c c c.
+\fBDistribution\fR	\fBKernel\fR	\fBtcm_qla2xxx\fR	\fBefct\fR	\fBFC-Tape\fR	\fBEnds\fR
+_
+Debian 12	6.1	yes	no	no	no
+Debian 13	6.12	yes	no	no	no
+Debian 13 backports	7.3	yes	no	yes	yes
+Ubuntu 22.04	5.15	yes	yes*	no	no
+Ubuntu 24.04	6.8	yes	yes*	no	no
+Ubuntu 24.04 HWE	7.0	yes	yes	yes	yes
+Ubuntu 26.04	7.0	yes	yes	yes	yes
+Proxmox VE 8	6.8	yes	yes	no	no
+Proxmox VE 9	7.0	yes	yes	yes	yes
+Fedora 43, 44	7.3	yes	yes	yes	yes
+EL8	4.18	no	no	\-	\-
+EL9	5.14	no	no	\-	\-
+EL10	6.12	no	no	\-	\-
+SLE 15 SP7	6.4	yes	yes	no	no
+openSUSE Leap 16.0	6.12	yes	yes	no	no
+openSUSE Slowroll	7.3	yes	yes	yes	yes
+openSUSE Tumbleweed	7.4	yes	yes	yes	yes
+.TE
+.PP
+* in \fIlinux\-modules\-extra\fR, which \fIlinux\-image\-generic\fR
+installs.
 .PP
 \fBEmulex\fR (\fBefct\fR), experimental: \fBstatus\fR shows
 \fBexperimental\fR for its ports. \fBefct\fR claims only PCI IDs
